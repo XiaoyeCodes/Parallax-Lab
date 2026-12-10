@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="zh-CN"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>互动视差壁纸</title>
+<style>
+/*__MOTION_CSS__*/
+*{box-sizing:border-box}html,body{margin:0;height:100%;overflow:hidden;background:#0b1423}
+body{display:grid;place-items:center;touch-action:none}
+.backdrop{position:absolute;inset:-2%;background-position:center;background-size:cover;filter:brightness(.65) saturate(.86)}
+.scene-plane{width:min(80vw,calc(90vh * var(--aspect)));aspect-ratio:var(--aspect);border-radius:2vh;filter:drop-shadow(0 18px 48px #03081599)}
+@media(orientation:portrait){.scene-plane{width:100vw;height:100%;border-radius:0}.scene-art{scale:1.09}}
+</style></head><body>
+<div class="backdrop"></div><div class="scene-plane" role="img" aria-label="多层互动壁纸"></div>
+<script>
+const scene = /*__SCENE__*/;
+/*__MOTION_JS__*/
+document.title = scene.title;
+document.body.style.setProperty('--aspect', scene.width / scene.height);
+document.querySelector('.backdrop').style.backgroundImage = 'url("' + scene.backdrop + '")';
+const motion = mountParallax(document.querySelector('.scene-plane'), scene, document.body);
+
+// Android wallpaper hosts differ in whether they forward orientation events.
+// Touch takes precedence; the automatic camera resumes after movement stops.
+let neutral = null, releaseTimer = 0, touching = false;
+document.addEventListener('pointerdown', () => { touching = true; clearTimeout(releaseTimer); });
+for (const type of ['pointerup', 'pointercancel']) {
+  document.addEventListener(type, () => { touching = false; });
+}
+window.addEventListener('orientationchange', () => { neutral = null; motion.release(); });
+window.addEventListener('deviceorientation', event => {
+  if (!Number.isFinite(event.gamma) || !Number.isFinite(event.beta) || touching || document.hidden) return;
+  if (matchMedia('(prefers-reduced-motion: reduce)').matches) return;
+  if (!neutral) neutral = [event.gamma, event.beta];
+  const x = (event.gamma - neutral[0]) / 22;
+  const y = (event.beta - neutral[1]) / 24;
+  if (Math.max(Math.abs(x), Math.abs(y)) < 0.08) return;
+  const angle = (screen.orientation?.angle || 0) * Math.PI / 180;
+  motion.aimAt(x * Math.cos(angle) + y * Math.sin(angle), y * Math.cos(angle) - x * Math.sin(angle));
+  clearTimeout(releaseTimer);
+  releaseTimer = setTimeout(motion.release, 450);
+});
+</script></body></html>

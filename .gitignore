@@ -1,9 +1,11 @@
 __pycache__/
 *.py[cod]
 *.pyo
+.venv/
 .DS_Store
 Thumbs.db
 25d-tasks/
 output/
 *.mp4
+!web/media/scene.mp4
 *.log

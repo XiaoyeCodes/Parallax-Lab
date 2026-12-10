@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#ffffff" />
+    <title>Parallax Lab · AI 视差壁纸工作室</title>
+    <link rel="icon" href="data:," />
+    <link rel="stylesheet" href="motion.css" />
+    <link rel="stylesheet" href="studio.css" />
+    <script defer src="scene.js"></script>
+    <script defer src="motion.js"></script>
+    <script defer src="studio.js"></script>
+  </head>
+  <body>
+    <header class="site-head">
+      <div class="nav-shell">
+        <a class="brand" href="#studio" id="brand-home" aria-label="Parallax Lab 首页"
+          ><span class="mark" aria-hidden="true"><i></i><i></i><i></i></span
+          >Parallax Lab</a
+        >
+        <nav aria-label="主导航">
+          <a href="#studio" data-nav="studio" class="is-active">AI 生成</a>
+          <a href="#gallery" data-nav="gallery">作品库</a>
+        </nav>
+        <div class="nav-actions">
+          <span class="bridge-pill" id="nav-bridge" hidden>
+            <span class="live-dot"></span><span id="nav-bridge-text">Antigravity</span>
+          </span>
+          <button class="guide pill" id="guide-open">
+            <span data-icon="book"></span>使用指南
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <main class="shell">
+      <!-- ==================== 主页视图：AI 生成 + 作品库 ==================== -->
+      <div id="home-view">
+        <section id="studio" class="content-section home-top-section" aria-labelledby="studio-title">
+          <div class="section-head">
+            <div>
+              <p class="section-tag">ANTIGRAVITY STUDIO</p>
+              <h1 class="studio-h1" id="studio-title">AI 生成视差壁纸</h1>
+            </div>
+            <div class="bridge-status" id="studio-bridge">
+              <span class="live-dot"></span>
+              <span id="studio-bridge-text">检测本地服务…</span>
+            </div>
+          </div>
+          <p class="section-intro">
+            输入你的壁纸创意（或上传一张原图），请求将直接发送至本地 Google Antigravity 模型，自动完成绘稿、Nano Banana 3 原生 RGBA 分层、60fps 渲染与全平台壁纸打包，完成后作品会自动加入下方作品库。
+          </p>
+
+          <div class="offline-banner" id="offline-banner" hidden>
+            <div>
+              <strong>当前为静态离线预览模式</strong>
+              <p>
+                要直接在网页内调用本地 Antigravity 生成新壁纸，请在 Antigravity 中运行
+                <code>scripts/studio_server.py</code> 并访问 <code>http://127.0.0.1:8787</code>；也可以点击下方「复制指令」直接发给 Antigravity。
+              </p>
+            </div>
+          </div>
+
+          <div class="studio-grid">
+            <form class="studio-card studio-form" id="gen-form">
+              <div class="field-group">
+                <div class="field-head">
+                  <label for="gen-prompt">壁纸创意描述</label>
+                  <span class="field-tip">建议包含主体、环境光影与前景元素</span>
+                </div>
+                <textarea
+                  id="gen-prompt"
+                  rows="4"
+                  placeholder="例如：霓虹雨夜的东京天台，白发赛博少女撑着透明雨伞回眸，背后是发光摩天大楼与漂浮全息广告，前景飘落发光樱花花瓣…"
+                ></textarea>
+                <div class="preset-row" id="preset-row" aria-label="灵感预设">
+                  <button type="button" class="preset-chip" data-preset="cyber-sakura">赛博雨夜樱花</button>
+                  <button type="button" class="preset-chip" data-preset="sky-island">浮空天空之城</button>
+                  <button type="button" class="preset-chip" data-preset="deep-jellyfish">深海发光水母</button>
+                  <button type="button" class="preset-chip" data-preset="snow-shrine">雪夜红叶神社</button>
+                </div>
+              </div>
+
+              <div class="field-row two-col">
+                <div class="field-group">
+                  <label for="gen-title">作品标题（可选）</label>
+                  <input id="gen-title" type="text" maxlength="40" placeholder="留空由 AI 自动拟定" />
+                </div>
+                <div class="field-group">
+                  <label for="gen-subject">主题标签（可选）</label>
+                  <input id="gen-subject" type="text" maxlength="20" placeholder="如：初音未来 / 赛博都市" />
+                </div>
+              </div>
+
+              <div class="field-row three-col">
+                <div class="field-group">
+                  <label for="gen-aspect">画面比例</label>
+                  <select id="gen-aspect">
+                    <option value="9:16" selected>9:16 竖屏手机</option>
+                    <option value="16:9">16:9 桌面横屏</option>
+                    <option value="2:3">2:3 竖版海报</option>
+                    <option value="3:4">3:4 平板竖屏</option>
+                    <option value="1:1">1:1 方形卡片</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="gen-fx">氛围粒子</label>
+                  <select id="gen-fx">
+                    <option value="auto" selected>智能匹配</option>
+                    <option value="fairy_motes">星光萤火</option>
+                    <option value="rain">细雨微光</option>
+                    <option value="embers">温暖余烬</option>
+                    <option value="stars">璀璨星空</option>
+                    <option value="none">无叠加特效</option>
+                  </select>
+                </div>
+                <div class="field-group">
+                  <label for="gen-model">Antigravity 模型</label>
+                  <select id="gen-model">
+                    <option value="pro" selected>Pro · 高品质分层</option>
+                    <option value="flash">Flash · 快速生成</option>
+                  </select>
+                </div>
+              </div>
+
+              <div class="field-group">
+                <label for="gen-file">上传参考原图（可选，留空则由 AI 直接绘稿）</label>
+                <div class="upload-zone" id="upload-zone">
+                  <input id="gen-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                  <div class="upload-empty" id="upload-empty">
+                    <span data-icon="upload"></span>
+                    <span>点击或拖拽图片到此处直接拆层（PNG / JPG / WebP）</span>
+                  </div>
+                  <div class="upload-preview" id="upload-preview" hidden>
+                    <img id="upload-thumb" alt="已上传参考图预览" />
+                    <div class="upload-meta">
+                      <strong id="upload-name"></strong>
+                      <span>将跳过绘稿，直接基于此图执行原生 RGBA 拆层</span>
+                    </div>
+                    <button type="button" class="pill outline small-pill" id="upload-clear">移除</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="form-actions">
+                <button type="submit" class="pill dark" id="gen-submit">
+                  <span data-icon="sparkle"></span>
+                  <span id="gen-submit-text">发送至 Antigravity 生成壁纸</span>
+                </button>
+                <button type="button" class="pill outline" id="gen-copy">
+                  <span data-icon="copy"></span>复制指令
+                </button>
+              </div>
+              <p class="form-message" id="gen-message" role="status" aria-live="polite" hidden></p>
+            </form>
+
+            <div class="studio-card studio-monitor" id="studio-monitor">
+              <div class="monitor-head">
+                <div>
+                  <small class="monitor-kicker">LIVE PIPELINE</small>
+                  <h3 id="monitor-title">等待生成任务</h3>
+                </div>
+                <span class="monitor-badge" id="monitor-badge">空闲</span>
+              </div>
+
+              <div class="progress-track" aria-hidden="true">
+                <div class="progress-fill" id="monitor-progress" style="width: 0%"></div>
+              </div>
+
+              <ol class="pipeline-steps" id="pipeline-steps">
+                <li data-stage="artwork"><span class="step-dot"></span><span>原画生成与裁边</span></li>
+                <li data-stage="prompts"><span class="step-dot"></span><span>景深分层设计</span></li>
+                <li data-stage="layers"><span class="step-dot"></span><span>Nano Banana 3 并行 RGBA 拆层</span></li>
+                <li data-stage="verify"><span class="step-dot"></span><span>Alpha 透明通道校验</span></li>
+                <li data-stage="render"><span class="step-dot"></span><span>60fps 2.5D 视差渲染</span></li>
+                <li data-stage="package"><span class="step-dot"></span><span>壁纸站点与全平台包导出</span></li>
+              </ol>
+
+              <div class="monitor-previews" id="monitor-previews" hidden>
+                <figure id="preview-artwork-box" hidden>
+                  <img id="preview-artwork-img" alt="原画实时预览" />
+                  <figcaption>原画底图</figcaption>
+                </figure>
+                <figure id="preview-qa-box" hidden>
+                  <img id="preview-qa-img" alt="RGBA 分层校验预览" />
+                  <figcaption>RGBA 分层校验</figcaption>
+                </figure>
+              </div>
+
+              <div class="monitor-done" id="monitor-done" hidden>
+                <p>新壁纸已制作完成并加入作品库！</p>
+                <div class="monitor-done-actions">
+                  <button type="button" class="pill dark small-pill" id="monitor-open-work">进入 3D 视差预览 →</button>
+                  <a class="pill outline small-pill" href="#gallery">前往作品库 ↓</a>
+                </div>
+              </div>
+
+              <div class="monitor-meta" id="monitor-meta" hidden>
+                <span>会话 ID：<code id="monitor-conv-id"></code></span>
+              </div>
+
+              <div class="history-box" id="history-box" hidden>
+                <div class="history-head">最近生成记录</div>
+                <div class="history-list" id="history-list"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <section id="gallery" class="content-section gallery-section" aria-labelledby="gallery-title">
+          <div class="section-head">
+            <div>
+              <p class="section-tag">WORKS GALLERY</p>
+              <h2 id="gallery-title">作品库</h2>
+            </div>
+            <div class="layer-count">
+              <span class="live-dot"></span>
+              <span id="gallery-count">共 1 件作品</span>
+            </div>
+          </div>
+          <p class="section-intro">点击任意作品卡片，进入完整的 3D 视差场景预览、图层拆解与全平台壁纸下载页。</p>
+          <div class="gallery-grid" id="gallery-grid"></div>
+        </section>
+      </div>
+
+      <!-- ==================== 作品详情视图：场景预览 + 图层解析 + 壁纸下载 ==================== -->
+      <div id="detail-view" hidden>
+        <div class="detail-topbar">
+          <button type="button" class="pill outline small-pill back-btn" id="back-to-gallery">
+            <span data-icon="arrowLeft"></span>返回作品库
+          </button>
+          <div class="detail-subnav" aria-label="作品页内导航">
+            <a href="#preview">场景预览</a>
+            <a href="#layers">图层解析</a>
+            <a href="#wallpapers">壁纸下载</a>
+          </div>
+        </div>
+
+        <section id="preview" aria-labelledby="scene-title">
+          <div class="hero">
+            <div class="hero-back" aria-hidden="true"></div>
+            <div class="hero-shade"></div>
+            <div class="hero-copy">
+              <div class="kicker">
+                <span class="live-dot"></span>精选场景<span class="slash">/</span
+                ><span id="subject"></span>
+              </div>
+              <h1 id="scene-title"></h1>
+              <p class="en-title" id="subtitle" lang="en"></p>
+              <p class="description" id="description"></p>
+              <div class="hero-actions">
+                <a class="pill white" href="#wallpapers"
+                  ><span data-icon="download"></span>获取壁纸</a
+                >
+                <button class="pill ghost" id="immersive-open">
+                  <span data-icon="expand"></span>沉浸预览
+                </button>
+              </div>
+            </div>
+            <div
+              class="stage-area"
+              id="stage"
+              tabindex="0"
+              aria-label="互动场景。移动指针、拖动或使用方向键改变视角"
+            >
+              <div class="orbit" aria-hidden="true"></div>
+              <div class="frame-stack">
+                <div class="frame-line one"></div>
+                <div class="frame-line two"></div>
+                <div
+                  class="scene-plane preview-plane"
+                  role="img"
+                  aria-label="多层视差场景"
+                ></div>
+              </div>
+            </div>
+            <div class="hero-spec" id="hero-spec"></div>
+          </div>
+          <div class="toolbar">
+            <div class="hint">
+              <span data-icon="pointer"></span>移动指针或拖动画面，体验视差
+            </div>
+            <div class="controls">
+              <label for="depth">景深强度</label
+              ><input
+                id="depth"
+                type="range"
+                min="0"
+                max="1.5"
+                step="0.1"
+                value="1"
+              /><output for="depth" id="depth-value">1.0×</output>
+              <button id="drift" class="drift" aria-pressed="true">
+                <span id="drift-icon"></span><span>自动运镜</span>
+              </button>
+            </div>
+          </div>
+        </section>
+
+        <section
+          id="layers"
+          class="content-section"
+          aria-labelledby="layers-title"
+        >
+          <div class="section-head">
+            <div>
+              <p class="section-tag">LAYER EXPLORER</p>
+              <h2 id="layers-title">景深图层</h2>
+            </div>
+            <div class="layer-count">
+              <span class="live-dot"></span
+              ><span id="count" aria-live="polite"></span>
+            </div>
+          </div>
+          <p class="section-intro">从远景到前景，点击图层可单独隐藏或显示。</p>
+          <div id="layer-grid" class="layer-grid"></div>
+        </section>
+
+        <section
+          id="wallpapers"
+          class="content-section"
+          aria-labelledby="downloads-title"
+        >
+          <div class="section-head">
+            <div>
+              <p class="section-tag">WALLPAPER EXPORT</p>
+              <h2 id="downloads-title">带到你的屏幕</h2>
+            </div>
+          </div>
+          <p class="section-intro">下载完整场景，选择适合设备的壁纸格式。</p>
+          <div class="downloads">
+            <article class="download-card computer">
+              <span class="platform-icon" data-icon="monitor"></span
+              ><small>WINDOWS</small>
+              <h3>交互桌面壁纸</h3>
+              <p>在 Lively Wallpaper 中导入 ZIP，移动鼠标即可改变视角。</p>
+              <a class="pill dark" id="dl-lively" href="media/lively-wallpaper.zip" download
+                >下载 Lively 壁纸包<span data-icon="download"></span
+              ></a>
+            </article>
+            <article class="download-card mobile">
+              <span class="platform-icon" data-icon="phone"></span
+              ><small>ANDROID</small>
+              <h3>分层动态壁纸</h3>
+              <p>在 Loomview 中导入单文件 HTML，保留触控和自动运镜。</p>
+              <a class="pill dark" id="dl-html" href="media/wallpaper.html" download
+                >下载互动 HTML<span data-icon="download"></span
+              ></a>
+            </article>
+            <article class="download-card still">
+              <span class="platform-icon" data-icon="image"></span
+              ><small>MOBILE</small>
+              <h3>相册壁纸</h3>
+              <p id="album-desc">保存图片到相册，设为手机主屏幕或锁屏壁纸。</p>
+              <div class="album-links">
+                <a class="pill dark" id="movie" download hidden
+                  >下载视频<span data-icon="download"></span></a
+                ><a class="pill outline" id="dl-jpg" href="media/wallpaper.jpg" download
+                  >保存 JPG</a
+                >
+              </div>
+            </article>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <footer class="shell">
+      <span class="footer-brand">Parallax Lab</span
+      ><a href="#studio" id="footer-top-link">返回顶部 ↑</a>
+    </footer>
+
+    <dialog
+      id="guide-dialog"
+      class="guide-dialog"
+      aria-labelledby="guide-title"
+    >
+      <div class="dialog-head">
+        <h2 id="guide-title">壁纸使用指南</h2>
+        <button class="close" aria-label="关闭指南" data-close>
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <h3>Windows 桌面</h3>
+      <p>
+        将下载的 ZIP 拖入 Lively Wallpaper，选择该作品。要跟随鼠标，在 Lively
+        设置里启用鼠标输入。
+      </p>
+      <h3>Android 主屏幕</h3>
+      <p>
+        把互动 HTML 传到手机，用 Loomview 选择该文件并应用为动态壁纸。也可将 MP4
+        用于支持视频壁纸的机型。
+      </p>
+      <h3>iPhone 锁屏与主屏幕</h3>
+      <p>
+        将 JPG
+        保存到「照片」，再从系统壁纸设置中选用。若要在唤醒锁屏时播放动画，需要先把视频转换为系统支持的实况照片。
+      </p>
+      <div class="guide-links">
+        <a
+          href="https://github.com/lively-community/lively"
+          target="_blank"
+          rel="noreferrer"
+          >Lively ↗</a
+        ><a
+          href="https://github.com/arclant/Loomview"
+          target="_blank"
+          rel="noreferrer"
+          >Loomview ↗</a
+        ><a
+          href="https://support.apple.com/zh-cn/120734"
+          target="_blank"
+          rel="noreferrer"
+          >Apple 指南 ↗</a
+        >
+      </div>
+    </dialog>
+
+    <dialog id="immersive" aria-label="沉浸式场景预览">
+      <div
+        class="immersive-stage"
+        tabindex="0"
+        aria-label="拖动或按方向键改变视角"
+      >
+        <div class="scene-plane immersive-plane"></div>
+      </div>
+      <button class="exit-preview pill" data-close>
+        <span data-icon="close"></span>退出预览
+      </button>
+    </dialog>
+  </body>
+</html>

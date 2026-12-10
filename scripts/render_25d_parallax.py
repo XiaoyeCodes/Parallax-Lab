@@ -7,6 +7,7 @@ import argparse
 import json
 import math
 import subprocess
+import tempfile
 from pathlib import Path
 
 import cv2
@@ -191,12 +192,14 @@ def render_from_config(cfg_path: Path) -> None:
     preset = str(cfg.get("preset", "medium"))
 
     cmd = [
-        "ffmpeg", "-y", "-f", "rawvideo", "-vcodec", "rawvideo",
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+        "-f", "rawvideo", "-vcodec", "rawvideo",
         "-pix_fmt", "rgb24", "-s", f"{W}x{H}", "-r", str(FPS), "-i", "-",
         "-c:v", "libx264", "-preset", preset, "-crf", crf,
         "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out_mp4),
     ]
-    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    err_file = tempfile.TemporaryFile()
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=err_file)
 
     qa_indices = {0: "0.0s", int(N_FRAMES * 0.25): f"{DURATION*0.25:.1f}s", int(N_FRAMES * 0.5): f"{DURATION*0.5:.1f}s", int(N_FRAMES * 0.75): f"{DURATION*0.75:.1f}s"}
     qa_frames = {}
@@ -243,8 +246,11 @@ def render_from_config(cfg_path: Path) -> None:
             qa_frames[qa_indices[idx]] = u8.copy()
 
     proc.stdin.close()
-    err = proc.stderr.read().decode("utf-8", errors="replace")
-    if proc.wait() != 0:
+    rc = proc.wait()
+    err_file.seek(0)
+    err = err_file.read().decode("utf-8", errors="replace")
+    err_file.close()
+    if rc != 0:
         raise RuntimeError(f"ffmpeg failed: {err[-600:]}")
 
     # Save 4-frame QA contact sheet

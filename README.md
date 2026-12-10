@@ -56,6 +56,30 @@ git clone https://github.com/maobao-ai/banana3-25d-parallax.git .agents/skills/b
 
 ## 使用方法
 
+### 预览网站、AI 在线生成与壁纸导出
+
+打开 [Parallax Lab 主站](web/index.html) 可离线预览「月下协奏曲」。移动指针、触屏拖动或聚焦预览区后按方向键可改变视角。图层开关和景深滑杆作用于预览，下载提供完整场景。
+
+**启用网页端 AI 生成壁纸（连接本地 Antigravity 模型）**：
+
+在 Antigravity 内启动本地 Studio 服务（自动继承 `ANTIGRAVITY_LS_ADDRESS` 与 `ANTIGRAVITY_CSRF_TOKEN`）：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/studio_server.py --port 8787
+```
+
+随后在浏览器打开 `http://127.0.0.1:8787`，即可在「AI 生成视差壁纸」面板中输入画面描述（或上传参考图），页面会将任务直接发送至本地 Google Antigravity 执行完整绘稿 → Nano Banana 3 并行 RGBA 拆层 → 60fps 渲染 → 全平台壁纸打包，并在完成后自动回传加载到顶部 3D 预览与下载区。
+
+Windows 使用 Lively 导入 ZIP。Android 使用 Loomview 打开离线互动 HTML。相册版提供 JPG，以及原任务已渲染的 MP4。iPhone 可直接使用 JPG，动态锁屏需要兼容的实况照片。
+
+从 Antigravity 已生成的任务导出独立站点与壁纸包：
+
+```powershell
+.\.venv\Scripts\python.exe scripts/build_wallpaper_site.py --task 25d-tasks/20261210_140820 --profile scenes/lunar-serenade.json
+```
+
+默认写入任务的 `output/site/`。其他任务只需替换 `--task` 并省略示例专用的 `--profile`，也可提供自己的标题与图层名称。生成和拆层继续使用下方的 Antigravity 流程。
+
 安装完成后，在 Antigravity 对话框里**直接拖入一张图**，发一句话即可：
 
 ```text
