@@ -62,15 +62,27 @@ def build(task, destination, profile):
             bounds = im.getbbox()
             if i < len(crops):
                 bounds = tuple(round(v * base_size[j % 2]) for j, v in enumerate(crops[i]))
-            thumb = ImageOps.fit(im.crop(bounds), (440, 252), centering=(0.5, 0.42))
+            thumb = ImageOps.fit(
+                im.crop(bounds),
+                (440, 252),
+                centering=(0.5, 0.14 if i == 0 and i >= len(crops) else 0.42),
+            )
             tile = Image.new("RGB", thumb.size, PALETTE[i % len(PALETTE)])
             tile.paste(thumb, mask=thumb.getchannel("A"))
             thumb_name = f"detail-{i + 1}.webp"
             tile.save(media / thumb_name, quality=88)
-            scene["layers"].append({
+            layer_entry = {
+                "file": item["file"],
                 "label": labels[i] if i < len(labels) else Path(item["file"]).stem,
-                "z": item["z"], "src": f"media/{name}", "thumb": f"media/{thumb_name}",
-            })
+                "z": item["z"],
+                "src": f"media/{name}",
+                "thumb": f"media/{thumb_name}",
+            }
+            if item.get("blur_sigma"):
+                layer_entry["blur_sigma"] = item["blur_sigma"]
+            if item.get("motion"):
+                layer_entry["motion"] = item["motion"]
+            scene["layers"].append(layer_entry)
         composite.convert("RGB").resize((width, height), Image.Resampling.LANCZOS).save(media / "wallpaper.jpg", quality=94)
         backdrop = ImageOps.fit(layers[0].convert("RGB"), (1500, 640), centering=(0.5, 0.02))
         if "skyline_layer" in profile:
@@ -87,7 +99,15 @@ def build(task, destination, profile):
 
         # A single offline HTML file also works in Android hosts that only accept one document.
         portable = dict(scene, backdrop=embedded(media / "backdrop.webp"))
-        portable["layers"] = [dict(z=l["z"], src=embedded(stage / l["src"])) for l in scene["layers"]]
+        portable["layers"] = [
+            {
+                "z": l["z"],
+                "src": embedded(stage / l["src"]),
+                **({"blur_sigma": l["blur_sigma"]} if l.get("blur_sigma") else {}),
+                **({"motion": l["motion"]} if l.get("motion") else {}),
+            }
+            for l in scene["layers"]
+        ]
         source = (WEB / "wallpaper.template.html").read_text(encoding="utf-8")
         source = source.replace("/*__MOTION_CSS__*/", (WEB / "motion.css").read_text(encoding="utf-8"))
         source = source.replace("/*__MOTION_JS__*/", (WEB / "motion.js").read_text(encoding="utf-8"))

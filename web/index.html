@@ -49,7 +49,7 @@
             </div>
           </div>
           <p class="section-intro">
-            输入你的壁纸创意（或上传一张原图），请求将直接发送至本地 Google Antigravity 模型，自动完成绘稿、Nano Banana 3 原生 RGBA 分层、60fps 渲染与全平台壁纸打包，完成后作品会自动加入下方作品库。
+            有原图时，上传后即可直接制作 2.5D 壁纸。只有文字创意时，Antigravity 会先绘制<strong>原画底图</strong>，等你确认后再拆层、渲染和打包。
           </p>
 
           <div class="offline-banner" id="offline-banner" hidden>
@@ -125,7 +125,7 @@
               </div>
 
               <div class="field-group">
-                <label for="gen-file">上传参考原图（可选，留空则由 AI 直接绘稿）</label>
+                <label for="gen-file">上传原图（可选）</label>
                 <div class="upload-zone" id="upload-zone">
                   <input id="gen-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
                   <div class="upload-empty" id="upload-empty">
@@ -146,7 +146,7 @@
               <div class="form-actions">
                 <button type="submit" class="pill dark" id="gen-submit">
                   <span data-icon="sparkle"></span>
-                  <span id="gen-submit-text">发送至 Antigravity 生成壁纸</span>
+                  <span id="gen-submit-text">先生成原画底图</span>
                 </button>
                 <button type="button" class="pill outline" id="gen-copy">
                   <span data-icon="copy"></span>复制指令
@@ -164,18 +164,54 @@
                 <span class="monitor-badge" id="monitor-badge">空闲</span>
               </div>
 
-              <div class="progress-track" aria-hidden="true">
+              <div class="progress-track" role="progressbar" aria-label="任务制作进度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0">
                 <div class="progress-fill" id="monitor-progress" style="width: 0%"></div>
               </div>
 
               <ol class="pipeline-steps" id="pipeline-steps">
-                <li data-stage="artwork"><span class="step-dot"></span><span>原画生成与裁边</span></li>
+                <li data-stage="artwork"><span class="step-dot"></span><span>原画底图生成与人工确认</span></li>
                 <li data-stage="prompts"><span class="step-dot"></span><span>景深分层设计</span></li>
                 <li data-stage="layers"><span class="step-dot"></span><span>Nano Banana 3 并行 RGBA 拆层</span></li>
                 <li data-stage="verify"><span class="step-dot"></span><span>Alpha 透明通道校验</span></li>
                 <li data-stage="render"><span class="step-dot"></span><span>60fps 2.5D 视差渲染</span></li>
                 <li data-stage="package"><span class="step-dot"></span><span>壁纸站点与全平台包导出</span></li>
               </ol>
+
+              <!-- Phase 1: 原画底图审核与迭代修改区 -->
+              <div class="draft-review" id="draft-review" hidden>
+                <div class="draft-review-head">
+                  <strong>请审阅原画底图</strong>
+                  <div class="draft-versions" id="draft-versions" role="tablist" aria-label="原画版本切换"></div>
+                </div>
+                <button type="button" class="draft-stage-btn" id="draft-zoom-btn" title="点击放大查看原图细节">
+                  <img id="draft-preview-img" alt="待确认的原画底图" />
+                  <span class="draft-zoom-tip">点击放大查看细节</span>
+                </button>
+                <p class="draft-note" id="draft-note" hidden></p>
+
+                <div class="draft-approve-row">
+                  <button type="button" class="pill dark draft-approve-btn" id="draft-approve-btn">
+                    <span data-icon="check"></span>
+                    <span id="draft-approve-text">满意，开始生成 2.5D 壁纸</span>
+                  </button>
+                </div>
+
+                <div class="draft-revise-box">
+                  <label for="draft-feedback">想调整某些细节？直接告诉我：</label>
+                  <textarea
+                    id="draft-feedback"
+                    rows="2"
+                    placeholder="例如：把头发改成银白色长发，雨伞更透明一点，远处霓虹招牌再亮一些，前景加几片粉青色花瓣…"
+                  ></textarea>
+                  <div class="draft-revise-actions">
+                    <button type="button" class="pill outline small-pill" id="draft-revise-btn">
+                      <span data-icon="refresh"></span>
+                      <span id="draft-revise-text">按意见重新生成原画</span>
+                    </button>
+                    <span class="draft-revise-hint">基于当前选中的版本修改，可反复迭代</span>
+                  </div>
+                </div>
+              </div>
 
               <div class="monitor-previews" id="monitor-previews" hidden>
                 <figure id="preview-artwork-box" hidden>
@@ -197,7 +233,10 @@
               </div>
 
               <div class="monitor-meta" id="monitor-meta" hidden>
-                <span>会话 ID：<code id="monitor-conv-id"></code></span>
+                <span id="monitor-conv-wrap">会话 ID：<code id="monitor-conv-id"></code></span>
+                <button type="button" class="danger-link" id="monitor-delete-btn" hidden>
+                  <span data-icon="trash"></span><span id="monitor-delete-text">删除草稿</span>
+                </button>
               </div>
 
               <div class="history-box" id="history-box" hidden>
@@ -230,10 +269,15 @@
           <button type="button" class="pill outline small-pill back-btn" id="back-to-gallery">
             <span data-icon="arrowLeft"></span>返回作品库
           </button>
-          <div class="detail-subnav" aria-label="作品页内导航">
-            <a href="#preview">场景预览</a>
-            <a href="#layers">图层解析</a>
-            <a href="#wallpapers">壁纸下载</a>
+          <div class="detail-topbar-right">
+            <div class="detail-subnav" aria-label="作品页内导航">
+              <a href="#preview">场景预览</a>
+              <a href="#layers">图层解析</a>
+              <a href="#wallpapers">壁纸下载</a>
+            </div>
+            <button type="button" class="pill danger-outline small-pill" id="detail-delete-btn" hidden>
+              <span data-icon="trash"></span>删除作品
+            </button>
           </div>
         </div>
 
@@ -246,7 +290,7 @@
                 <span class="live-dot"></span>精选场景<span class="slash">/</span
                 ><span id="subject"></span>
               </div>
-              <h1 id="scene-title"></h1>
+              <h1 id="scene-title" tabindex="-1"></h1>
               <p class="en-title" id="subtitle" lang="en"></p>
               <p class="description" id="description"></p>
               <div class="hero-actions">
@@ -258,24 +302,23 @@
                 </button>
               </div>
             </div>
-            <div
-              class="stage-area"
-              id="stage"
-              tabindex="0"
-              aria-label="互动场景。移动指针、拖动或使用方向键改变视角"
-            >
-              <div class="orbit" aria-hidden="true"></div>
-              <div class="frame-stack">
-                <div class="frame-line one"></div>
-                <div class="frame-line two"></div>
-                <div
-                  class="scene-plane preview-plane"
-                  role="img"
-                  aria-label="多层视差场景"
-                ></div>
-              </div>
+            <div class="stage-area">
+              <figure
+                class="preview-display"
+                id="stage"
+                tabindex="0"
+                aria-label="互动场景。移动指针、拖动或使用方向键改变视角"
+              >
+                <div class="display-mat">
+                  <div
+                    class="scene-plane preview-plane"
+                    role="img"
+                    aria-label="多层视差场景"
+                  ></div>
+                </div>
+                <figcaption class="hero-spec" id="hero-spec"></figcaption>
+              </figure>
             </div>
-            <div class="hero-spec" id="hero-spec"></div>
           </div>
           <div class="toolbar">
             <div class="hint">
@@ -308,12 +351,38 @@
               <p class="section-tag">LAYER EXPLORER</p>
               <h2 id="layers-title">景深图层</h2>
             </div>
-            <div class="layer-count">
-              <span class="live-dot"></span
-              ><span id="count" aria-live="polite"></span>
+            <div class="layers-head-right">
+              <div class="layer-count">
+                <span class="live-dot"></span
+                ><span id="count" aria-live="polite"></span>
+              </div>
+              <button
+                type="button"
+                class="pill outline small-pill layer-edit-toggle"
+                id="layer-edit-toggle"
+                aria-pressed="false"
+              >
+                <span data-icon="sliders"></span><span id="layer-edit-toggle-text">编辑图层</span>
+              </button>
             </div>
           </div>
-          <p class="section-intro">从远景到前景，点击图层可单独隐藏或显示。</p>
+          <p class="section-intro" id="layers-intro">从远景到前景，点击图层可单独隐藏或显示。</p>
+          <div class="layer-editor-bar" id="layer-editor-bar" hidden>
+            <div class="layer-editor-tip">
+              拖拽图层卡片可调整前后叠放顺序（左远右近），修改 Z 深度 / 柔焦 / 悬浮微动将实时同步到上方 3D 预览。
+            </div>
+            <div class="layer-editor-actions">
+              <label class="rerender-check" id="layer-rerender-wrap">
+                <input type="checkbox" id="layer-rerender-mp4" />
+                <span>同时重渲 MP4</span>
+              </label>
+              <button type="button" class="pill outline small-pill" id="layer-reset-btn">重置</button>
+              <button type="button" class="pill dark small-pill" id="layer-save-btn">
+                <span data-icon="check"></span><span id="layer-save-text">保存并更新壁纸包</span>
+              </button>
+            </div>
+          </div>
+          <p class="form-message layer-save-msg" id="layer-save-msg" role="status" aria-live="polite" hidden></p>
           <div id="layer-grid" class="layer-grid"></div>
         </section>
 
@@ -362,6 +431,10 @@
               </div>
             </article>
           </div>
+        </section>
+        <section id="work-picker" class="content-section" aria-labelledby="work-picker-title" hidden>
+          <h2 id="work-picker-title">切换作品</h2>
+          <div class="work-picker-list" id="work-picker-list"></div>
         </section>
       </div>
     </main>
@@ -428,6 +501,32 @@
       <button class="exit-preview pill" data-close>
         <span data-icon="close"></span>退出预览
       </button>
+    </dialog>
+
+    <dialog id="image-lightbox" class="image-lightbox" aria-label="原画大图预览">
+      <img id="lightbox-img" alt="原画放大预览" />
+      <button class="exit-preview pill" data-close>
+        <span data-icon="close"></span>关闭预览
+      </button>
+    </dialog>
+
+    <dialog id="confirm-delete-dialog" class="guide-dialog confirm-dialog" aria-labelledby="confirm-delete-title">
+      <div class="dialog-head">
+        <h2 id="confirm-delete-title">确认删除？</h2>
+        <button class="close" aria-label="取消" data-close>
+          <span data-icon="close"></span>
+        </button>
+      </div>
+      <p class="confirm-target" id="confirm-delete-target"></p>
+      <p class="confirm-warn" id="confirm-delete-warn">
+        删除后将永久移除本地任务目录中的原画草稿、RGBA 图层、渲染视频与壁纸包，此操作无法撤销。
+      </p>
+      <div class="confirm-actions">
+        <button type="button" class="pill outline" id="confirm-delete-cancel" data-close>取消</button>
+        <button type="button" class="pill danger-solid" id="confirm-delete-ok">
+          <span data-icon="trash"></span><span id="confirm-delete-ok-text">确认永久删除</span>
+        </button>
+      </div>
     </dialog>
   </body>
 </html>

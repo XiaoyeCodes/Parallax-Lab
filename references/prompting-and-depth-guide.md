@@ -1,7 +1,10 @@
 # VFX Layering, Prompting & Pitfall Reference
 
 ## 1. What Makes a Great 2.5D Parallax Scene
-1. **3–5 clear physical depth bands**: far horizon (`Z = 2200–2600`) → midground structure/water (`Z = 1200–1600`) → hero subject (`Z = 800–1000`) → extreme framing foreground (`Z = 540–680`, e.g., close flowers, balcony, railing, foliage).
+1. **4–5 clear physical depth bands with strong hero pop**:
+   - Far sky / horizon (`Z = 2800–3200`, `blur_sigma: 0.7–0.9`) → Mid-far terrain / valley / skyline (`Z = 1950–2150`, `blur_sigma: 0.2–0.3`) → Midground overlapping clouds / structures / holograms (`Z = 1350–1500`) → **Hero subject pulled prominently forward (`Z = 740–840`)** → Extreme framing foreground (`Z = 520–600`, e.g., close flowers, balcony, railing, foliage, wind ribbons).
+   - **Avoid "flat pancake" backgrounds**: For scenic / aerial / cityscape compositions, ALWAYS split far sky/mountains (`L1`) from the mid-far ground/valley/city (`L2`), and never leave the hero subject buried around `Z >= 960` behind faint corner particles that steal the normalized parallax range!
+   - **Multi-Z Sub-Splitting for Atmospheric Clusters**: When an extracted RGBA layer contains disconnected elements spanning multiple depths (e.g., distant horizon clouds vs mid-altitude clouds vs close foreground puffy clouds, or far vs near floating petals/lanterns), run `scripts/split_layer_islands.py --task-dir <task_dir> --auto` before rendering so different clouds/elements receive their own distinct `Z` values and naturally sandwich the hero subject!
 2. **Independent living micro-elements**: fairies, seagulls, soot sprites, butterflies, lanterns, sky-fish. Isolating them onto their own RGBA layer creates magical life with zero AI morphing.
 3. **Avoid "sliding foot/reflection" glitches**:
    - When a character stands next to a reflective puddle or casts a sharp ground reflection, instruct `L1`/`L2` to remove the character's reflection and replace it with clean ambient puddle light/ripples; keep horizontal `amp_x` modest (`20–32`) and rely more on `dolly_z`.
