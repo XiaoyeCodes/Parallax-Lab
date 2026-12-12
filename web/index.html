@@ -168,6 +168,41 @@
                 <div class="progress-fill" id="monitor-progress" style="width: 0%"></div>
               </div>
 
+              <div class="monitor-live-note" id="monitor-live-note" role="status" aria-live="polite" hidden>
+                <span class="live-note-dot"></span>
+                <span id="monitor-live-note-text"></span>
+              </div>
+
+              <div class="monitor-error" id="monitor-error" role="alert" hidden>
+                <div class="monitor-error-head">
+                  <div class="monitor-error-title-wrap">
+                    <span class="monitor-error-icon" data-icon="alert"></span>
+                    <strong id="monitor-error-title">生成失败</strong>
+                  </div>
+                  <div class="monitor-error-pills">
+                    <span class="monitor-error-code" id="monitor-error-code" hidden></span>
+                    <span class="monitor-error-timer" id="monitor-error-timer" hidden></span>
+                  </div>
+                </div>
+                <p class="monitor-error-msg" id="monitor-error-msg"></p>
+                <ul class="monitor-error-tips" id="monitor-error-tips" hidden></ul>
+                <details class="monitor-error-detail" id="monitor-error-detail-wrap" hidden>
+                  <summary>查看原始报错详情</summary>
+                  <pre id="monitor-error-detail"></pre>
+                </details>
+                <div class="monitor-error-actions">
+                  <button type="button" class="pill dark small-pill" id="monitor-retry-btn" hidden>
+                    <span data-icon="refresh"></span>
+                    <span id="monitor-retry-text">重试当前步骤</span>
+                  </button>
+                  <button type="button" class="pill outline small-pill" id="monitor-upload-draft-btn" hidden>
+                    <span data-icon="upload"></span>
+                    <span id="monitor-upload-draft-text">改用本地图片继续</span>
+                  </button>
+                  <input id="monitor-upload-draft-file" type="file" accept="image/png,image/jpeg,image/webp" hidden />
+                </div>
+              </div>
+
               <ol class="pipeline-steps" id="pipeline-steps">
                 <li data-stage="artwork"><span class="step-dot"></span><span>原画底图生成与人工确认</span></li>
                 <li data-stage="prompts"><span class="step-dot"></span><span>景深分层设计</span></li>
@@ -225,12 +260,20 @@
               </div>
 
               <div class="monitor-done" id="monitor-done" hidden>
-                <p>新壁纸已制作完成并加入作品库！</p>
+                <p id="monitor-done-text">新壁纸已制作完成并加入作品库！</p>
                 <div class="monitor-done-actions">
                   <button type="button" class="pill dark small-pill" id="monitor-open-work">进入 3D 视差预览 →</button>
                   <a class="pill outline small-pill" href="#gallery">前往作品库 ↓</a>
                 </div>
               </div>
+
+              <details class="monitor-events" id="monitor-events" hidden>
+                <summary>
+                  <span>交互状态日志</span>
+                  <span class="monitor-events-count" id="monitor-events-count">0 条</span>
+                </summary>
+                <ul class="monitor-events-list" id="monitor-events-list"></ul>
+              </details>
 
               <div class="monitor-meta" id="monitor-meta" hidden>
                 <span id="monitor-conv-wrap">会话 ID：<code id="monitor-conv-id"></code></span>

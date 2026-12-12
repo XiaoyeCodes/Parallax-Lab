@@ -1542,6 +1542,10 @@ body:has(dialog[open]) {
   background: #fef5e7;
   color: #925c0e;
 }
+.monitor-badge.is-error {
+  background: #feecec;
+  color: #b42318;
+}
 .progress-track {
   height: 7px;
   border-radius: 999px;
@@ -1555,6 +1559,136 @@ body:has(dialog[open]) {
   border-radius: inherit;
   background: linear-gradient(90deg, #5878ff, #8174ed, #38bdf8);
   transition: width 0.4s ease;
+}
+.progress-fill.is-error {
+  background: linear-gradient(90deg, #e5484d, #f97316);
+}
+.monitor-live-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 9px 12px;
+  border-radius: 11px;
+  border: 1px solid #dfe4f7;
+  background: #f5f7ff;
+  color: #323c70;
+  font-size: 12.5px;
+  line-height: 1.55;
+}
+.live-note-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: #5878ff;
+  margin-top: 6px;
+  flex: 0 0 auto;
+  box-shadow: 0 0 0 3px rgba(88, 120, 255, 0.2);
+}
+.monitor-error {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 14px 15px;
+  border-radius: 14px;
+  border: 1px solid #f5c6cb;
+  background: #fff5f5;
+  color: #7f1d1d;
+}
+.monitor-error-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.monitor-error-title-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 14px;
+  color: #991b1b;
+}
+.monitor-error-icon {
+  width: 17px;
+  height: 17px;
+  color: #dc2626;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+.monitor-error-icon svg {
+  width: 17px;
+  height: 17px;
+}
+.monitor-error-pills {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.monitor-error-code,
+.monitor-error-timer {
+  padding: 2px 8px;
+  border-radius: 999px;
+  font: 600 10.5px Consolas, 'SFMono-Regular', monospace;
+}
+.monitor-error-code {
+  background: rgba(220, 38, 38, 0.12);
+  color: #991b1b;
+}
+.monitor-error-timer {
+  background: #fef3c7;
+  color: #92400e;
+}
+.monitor-error-msg {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.6;
+  color: #7f1d1d;
+}
+.monitor-error-tips {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: 12px;
+  line-height: 1.55;
+  color: #8c2d2d;
+}
+.monitor-error-detail {
+  border-top: 1px dashed #f1c0c5;
+  padding-top: 8px;
+  font-size: 12px;
+}
+.monitor-error-detail summary {
+  cursor: pointer;
+  color: #9b2c2c;
+  font-weight: 600;
+  user-select: none;
+}
+.monitor-error-detail pre {
+  margin: 8px 0 0;
+  padding: 9px 10px;
+  border-radius: 9px;
+  background: rgba(127, 29, 29, 0.06);
+  color: #6b1d1d;
+  font: 11px/1.55 Consolas, 'SFMono-Regular', monospace;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow: auto;
+}
+.monitor-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding-top: 2px;
+}
+.monitor-error-actions .pill:disabled {
+  opacity: 0.55;
 }
 @media (prefers-reduced-motion: no-preference) {
   .progress-fill.is-running::after {
@@ -1607,6 +1741,14 @@ body:has(dialog[open]) {
 .pipeline-steps li.is-active .step-dot {
   background: #5878ff;
   box-shadow: 0 0 0 4px rgba(88, 120, 255, 0.2);
+}
+.pipeline-steps li.is-error {
+  color: #b42318;
+  font-weight: 600;
+}
+.pipeline-steps li.is-error .step-dot {
+  background: #dc2626;
+  box-shadow: 0 0 0 4px rgba(220, 38, 38, 0.18);
 }
 .monitor-previews {
   display: grid;
@@ -1801,6 +1943,79 @@ body:has(dialog[open]) {
   gap: 8px;
   flex-wrap: wrap;
 }
+.monitor-events {
+  border-radius: 12px;
+  border: 1px solid #e5e8f2;
+  background: #f9fafd;
+  padding: 9px 12px;
+  font-size: 12px;
+}
+.monitor-events summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  cursor: pointer;
+  color: #4b5267;
+  font-weight: 600;
+  user-select: none;
+  list-style: none;
+}
+.monitor-events summary::-webkit-details-marker {
+  display: none;
+}
+.monitor-events-count {
+  font: 600 11px Consolas, 'SFMono-Regular', monospace;
+  color: #6b7285;
+}
+.monitor-events-list {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 10px 0 0;
+  border-top: 1px solid #e7eaf3;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  max-height: 180px;
+  overflow: auto;
+}
+.monitor-events-list li {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  line-height: 1.5;
+  color: #3f4659;
+}
+.event-time {
+  flex: 0 0 auto;
+  font: 10.5px Consolas, 'SFMono-Regular', monospace;
+  color: #7c8499;
+}
+.event-tag {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: #eceff7;
+  color: #485068;
+}
+.event-tag.is-ok {
+  background: #e7f7ef;
+  color: #166534;
+}
+.event-tag.is-error {
+  background: #feecec;
+  color: #b42318;
+}
+.event-tag.is-live {
+  background: #eef1ff;
+  color: #3948c6;
+}
+.event-msg {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
 .monitor-meta {
   display: flex;
   align-items: center;
@@ -1862,6 +2077,16 @@ body:has(dialog[open]) {
   font-size: 11px;
   font-family: Consolas, 'Microsoft YaHei', monospace;
   color: #565d72;
+}
+.history-item-state.is-error {
+  color: #b42318;
+  font-weight: 600;
+}
+.history-item-state.is-done {
+  color: #1a664b;
+}
+.history-item-state.is-running {
+  color: #3948c6;
 }
 @media (max-width: 850px) {
   .shell,

@@ -14,18 +14,23 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hmac
 import json
 import mimetypes
 import os
+import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import threading
+import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime
+import uuid
+from datetime import datetime, timezone
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,11 +39,18 @@ from typing import Any
 REPO_ROOT = Path(__file__).resolve().parents[1]
 WEB_DIR = REPO_ROOT / "web"
 TASKS_DIR = REPO_ROOT / "25d-tasks"
+BRAIN_DIR = (
+    Path(os.environ["ANTIGRAVITY_BRAIN_DIR"])
+    if os.environ.get("ANTIGRAVITY_BRAIN_DIR", "").strip()
+    else Path.home() / ".gemini" / "antigravity" / "brain"
+)
 PYTHON_EXE = (
     REPO_ROOT / ".venv" / "Scripts" / "python.exe"
     if (REPO_ROOT / ".venv" / "Scripts" / "python.exe").is_file()
     else Path(sys.executable)
 )
+REPORT_SCRIPT = REPO_ROOT / "scripts" / "report_job_event.py"
+STUDIO_BASE_URL = ""
 
 ASPECT_DIMENSIONS = {
     "9:16": (1080, 1920),
@@ -50,10 +62,83 @@ ASPECT_DIMENSIONS = {
 
 ALLOWED_FX = {"auto", "fairy_motes", "embers", "stars", "rain", "none"}
 ALLOWED_MODELS = {"pro", "flash", "flash_lite"}
+VALID_CALLBACK_EVENTS = {"started", "progress", "draft_ready", "completed", "failed", "cancelled"}
 JOB_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 DRAFT_FILE_RE = re.compile(r"^v(\d+)\.(png|jpg|jpeg|webp)$", re.I)
+SUBAGENT_CREATED_RE = re.compile(r'"conversationId"\s*:\s*"([a-f0-9-]{8,64})"', re.I)
+SYSTEM_SENDER_RE = re.compile(r"\bsender=([a-f0-9-]{8,64})\b", re.I)
+RETRY_AFTER_RE = re.compile(
+    r"(?:reset\s+after|retry\s+after|重置时间[^\w]*|倒计时[^\w]*|大约\s*)\s*`?(\d+\s*h(?:\s*\d+\s*m)?(?:\s*\d+\s*s)?|\d+\s*m(?:\s*\d+\s*s)?|\d+\s*s)`?",
+    re.I,
+)
 RESERVE_LOCK = threading.Lock()
 JOB_LOCKS = [threading.Lock() for _ in range(32)]
+
+
+class SSEBroker:
+    """Thread-safe pub/sub broker for Server-Sent Events (/api/events)."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._subscribers: set[queue.Queue[tuple[str, dict[str, Any]] | None]] = set()
+        self._closed = False
+
+    def subscribe(self) -> queue.Queue[tuple[str, dict[str, Any]] | None]:
+        q: queue.Queue[tuple[str, dict[str, Any]] | None] = queue.Queue(maxsize=64)
+        with self._lock:
+            if self._closed:
+                q.put_nowait(None)
+            else:
+                self._subscribers.add(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[tuple[str, dict[str, Any]] | None]) -> None:
+        with self._lock:
+            self._subscribers.discard(q)
+
+    def publish(self, event: str, data: dict[str, Any]) -> None:
+        with self._lock:
+            if self._closed:
+                return
+            targets = list(self._subscribers)
+        for q in targets:
+            try:
+                q.put_nowait((event, data))
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait((event, data))
+                except queue.Empty:
+                    pass
+
+    def close_all(self) -> None:
+        with self._lock:
+            self._closed = True
+            targets = list(self._subscribers)
+            self._subscribers.clear()
+        for q in targets:
+            try:
+                q.put_nowait(None)
+            except queue.Full:
+                pass
+
+
+EVENT_BROKER = SSEBroker()
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def local_now_str() -> str:
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    pending = path.with_suffix(path.suffix + ".tmp")
+    pending.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    pending.replace(path)
 
 
 def write_job_meta(path: Path, meta: dict[str, Any]) -> None:
@@ -61,6 +146,378 @@ def write_job_meta(path: Path, meta: dict[str, Any]) -> None:
     pending = path.with_suffix(".tmp")
     pending.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     pending.replace(path)
+
+
+def ensure_callback_token(meta: dict[str, Any]) -> str:
+    token = str(meta.get("callback_token") or "").strip()
+    if not token:
+        token = secrets.token_hex(16)
+        meta["callback_token"] = token
+    return token
+
+
+def write_callback_config(task_dir: Path, meta: dict[str, Any], base_url: str = "") -> None:
+    resolved_base = (base_url or STUDIO_BASE_URL).rstrip("/")
+    token = ensure_callback_token(meta)
+    cb = {
+        "job_id": task_dir.name,
+        "url": f"{resolved_base}/api/jobs/{task_dir.name}/events" if resolved_base else "",
+        "token": token,
+        "phase": meta.get("phase") or "draft",
+        "attempt": int(meta.get("attempt", 1) or 1),
+    }
+    atomic_write_json(task_dir / "callback.json", cb)
+
+
+def read_job_events(task_dir: Path, limit: int = 12) -> list[dict[str, Any]]:
+    events_path = task_dir / "events.jsonl"
+    if not events_path.is_file():
+        return []
+    items: list[dict[str, Any]] = []
+    try:
+        for line in events_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    items.append(obj)
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return []
+    return items[-limit:] if limit > 0 else items
+
+
+def append_job_event(task_dir: Path, record: dict[str, Any]) -> None:
+    events_path = task_dir / "events.jsonl"
+    event_id = str(record.get("eventId") or "").strip()
+    if event_id and events_path.is_file():
+        for existing in read_job_events(task_dir, limit=25):
+            if existing.get("eventId") == event_id:
+                return
+    events_path.parent.mkdir(parents=True, exist_ok=True)
+    with events_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+
+def read_agent_status(task_dir: Path) -> dict[str, Any] | None:
+    status_path = task_dir / "agent_status.json"
+    if not status_path.is_file():
+        return None
+    try:
+        data = json.loads(status_path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def clear_agent_status(task_dir: Path) -> None:
+    status_path = task_dir / "agent_status.json"
+    try:
+        if status_path.is_file():
+            status_path.unlink()
+    except OSError:
+        pass
+
+
+def record_studio_event(
+    task_dir: Path,
+    event: str,
+    *,
+    phase: str = "",
+    stage: str = "",
+    code: str = "",
+    message: str = "",
+    detail: str = "",
+    retry_after: str = "",
+    recoverable: bool = True,
+    suggestions: list[str] | None = None,
+    conversation_id: str = "",
+    attempt: int = 1,
+    source: str = "studio",
+    update_status_file: bool = False,
+    event_id: str = "",
+) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "eventId": event_id or uuid.uuid4().hex[:16],
+        "jobId": task_dir.name,
+        "event": event,
+        "phase": phase,
+        "stage": stage,
+        "code": code,
+        "message": message,
+        "detail": detail,
+        "retryAfter": retry_after,
+        "recoverable": bool(recoverable),
+        "suggestions": [s for s in (suggestions or []) if s],
+        "conversationId": conversation_id,
+        "attempt": int(attempt or 1),
+        "source": source,
+        "timestamp": utc_now_iso(),
+        "localTime": local_now_str(),
+        "epoch": datetime.now().timestamp(),
+    }
+    append_job_event(task_dir, record)
+    if update_status_file:
+        atomic_write_json(task_dir / "agent_status.json", record)
+    return record
+
+
+def error_title_for_code(code: str) -> str:
+    mapping = {
+        "QUOTA_EXHAUSTED": "生图模型配额已耗尽",
+        "CONTENT_BLOCKED": "内容被安全策略拦截",
+        "NETWORK_ERROR": "模型连接异常",
+        "SCRIPT_ERROR": "本地渲染/脚本执行失败",
+        "TOOL_ERROR": "Antigravity 工具调用失败",
+        "NO_ARTIFACT_PRODUCED": "执行结束但未生成预期文件",
+        "AGENT_FAILED": "Antigravity 执行失败",
+        "CANCELLED": "任务已取消",
+    }
+    return mapping.get(code.upper(), "生成任务失败")
+
+
+def default_suggestions_for_code(code: str, phase: str, retry_after: str = "") -> list[str]:
+    c = code.upper()
+    if c == "QUOTA_EXHAUSTED":
+        wait_tip = f"等待约 {retry_after} 额度重置后点击「重试当前步骤」" if retry_after else "等待生图额度重置后点击「重试当前步骤」"
+        if phase == "draft":
+            return [wait_tip, "或点击「改用本地图片继续」上传已有原图，跳过生图直接拆层"]
+        return [wait_tip, "检查 Antigravity Settings → Models & Usage 查看剩余额度"]
+    if c == "CONTENT_BLOCKED":
+        if phase == "draft":
+            return ["调整创意描述措辞后重新提交", "或上传本地原图直接制作 2.5D 壁纸"]
+        return ["检查原图或提示词内容后重试"]
+    if c == "NETWORK_ERROR":
+        return ["确认网络连接正常后点击「重试当前步骤」"]
+    return ["查看错误详情后点击「重试当前步骤」", "也可在 Antigravity 会话中查看完整上下文"]
+
+
+def clean_markdown_snippet(text: str, max_len: int = 200) -> str:
+    cleaned = re.sub(r"```[\s\S]*?```", " ", text or "")
+    cleaned = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", cleaned)
+    cleaned = re.sub(r"[#*_`>]+", "", cleaned)
+    lines = [ln.strip() for ln in cleaned.splitlines() if ln.strip()]
+    joined = " ".join(lines[:3])
+    joined = re.sub(r"\s+", " ", joined).strip()
+    if len(joined) > max_len:
+        joined = joined[: max_len - 1].rstrip() + "…"
+    return joined
+
+
+def classify_error_text(raw_text: str, planner_text: str = "", phase: str = "draft") -> dict[str, Any]:
+    combined = f"{raw_text or ''}\n{planner_text or ''}"
+    lower = combined.lower()
+
+    retry_match = RETRY_AFTER_RE.search(combined)
+    retry_after = re.sub(r"\s+", "", retry_match.group(1)) if retry_match else ""
+
+    if any(k in lower for k in ("resource_exhausted", "http 429", "code 429", "quota exceeded", "exhausted your capacity", "配额已用完", "额度用完")):
+        code = "QUOTA_EXHAUSTED"
+        message = (
+            f"Antigravity 内置生图模型配额已耗尽（HTTP 429），预计 {retry_after} 后重置。"
+            if retry_after
+            else "Antigravity 内置生图模型配额已耗尽（HTTP 429），请等待配额重置后重试。"
+        )
+    elif any(k in lower for k in ("safety", "content_filter", "policy violation", "prohibited", "安全策略", "合规拦截")):
+        code = "CONTENT_BLOCKED"
+        message = "生图请求被模型安全策略拦截，未能生成图片。"
+    elif any(k in lower for k in ("connection refused", "timed out", "urlerror", "network error", "transport error")):
+        code = "NETWORK_ERROR"
+        message = "调用 Antigravity 模型或工具时发生网络/传输异常。"
+    elif any(k in lower for k in ("traceback", "calledprocesserror", "returncode", "script")):
+        code = "SCRIPT_ERROR"
+        message = clean_markdown_snippet(planner_text or raw_text) or "本地脚本执行失败，未能完成当前步骤。"
+    else:
+        code = "AGENT_FAILED" if (raw_text or planner_text) else "NO_ARTIFACT_PRODUCED"
+        message = clean_markdown_snippet(planner_text or raw_text) or "Antigravity 已结束本轮执行，但未生成预期文件。"
+
+    detail = (raw_text or planner_text or "").strip()
+    if len(detail) > 1200:
+        detail = detail[:1199].rstrip() + "…"
+
+    return {
+        "code": code,
+        "title": error_title_for_code(code),
+        "message": message,
+        "detail": detail,
+        "retryAfter": retry_after,
+        "recoverable": True,
+        "suggestions": default_suggestions_for_code(code, phase, retry_after),
+    }
+
+
+def _parse_iso_epoch(raw: str) -> float:
+    if not raw:
+        return 0.0
+    try:
+        return datetime.fromisoformat(raw.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return 0.0
+
+
+def inspect_conversation_transcript(conv_id: str, min_epoch: float = 0.0) -> dict[str, Any]:
+    """Read local Antigravity conversation transcript as a fallback when no callback arrived."""
+    empty: dict[str, Any] = {
+        "exists": False,
+        "turn_finished": False,
+        "has_pending_subagent": False,
+        "has_hard_error": False,
+        "last_step_index": -1,
+        "last_step_epoch": 0.0,
+        "idle_seconds": 0.0,
+        "planner_text": "",
+        "error_text": "",
+    }
+    if not conv_id:
+        return empty
+    transcript_path = BRAIN_DIR / conv_id / ".system_generated" / "logs" / "transcript.jsonl"
+    if not transcript_path.is_file():
+        return empty
+
+    entries: list[dict[str, Any]] = []
+    try:
+        for line in transcript_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                obj = json.loads(line)
+                if isinstance(obj, dict):
+                    entries.append(obj)
+            except json.JSONDecodeError:
+                continue
+    except OSError:
+        return empty
+
+    if not entries:
+        return empty
+
+    spawned: set[str] = set()
+    replied: set[str] = set()
+    last_planner_text = ""
+    last_error_text = ""
+    last_step_index = -1
+    last_step_epoch = 0.0
+
+    for entry in entries:
+        idx = entry.get("step_index")
+        if isinstance(idx, int):
+            last_step_index = max(last_step_index, idx)
+        ts = _parse_iso_epoch(str(entry.get("created_at") or ""))
+        if ts > last_step_epoch:
+            last_step_epoch = ts
+
+        etype = str(entry.get("type") or "")
+        content = str(entry.get("content") or "")
+
+        if etype == "GENERIC":
+            for m in SUBAGENT_CREATED_RE.finditer(content):
+                spawned.add(m.group(1))
+        elif etype == "SYSTEM_MESSAGE":
+            for m in SYSTEM_SENDER_RE.finditer(content):
+                replied.add(m.group(1))
+            lower_c = content.lower()
+            if any(
+                tok in lower_c
+                for tok in (
+                    "resource_exhausted",
+                    "http 429",
+                    "quota exceeded",
+                    "exhausted your capacity",
+                    "failed",
+                    "could not generate",
+                    "error in tool execution",
+                    "blocked",
+                    "safety",
+                )
+            ):
+                last_error_text = content
+        elif etype == "PLANNER_RESPONSE":
+            if content.strip():
+                last_planner_text = content.strip()
+
+    last_entry = entries[-1]
+    pending_subagents = spawned - replied
+    has_pending = len(pending_subagents) > 0
+    turn_finished = (
+        str(last_entry.get("type") or "") == "PLANNER_RESPONSE"
+        and str(last_entry.get("status") or "") == "DONE"
+        and not last_entry.get("tool_calls")
+        and not has_pending
+    )
+
+    try:
+        mtime = transcript_path.stat().st_mtime
+    except OSError:
+        mtime = last_step_epoch
+    ref_epoch = max(last_step_epoch, mtime)
+    if min_epoch > 0 and ref_epoch < min_epoch - 5.0:
+        return empty
+
+    idle_seconds = max(0.0, datetime.now().timestamp() - ref_epoch) if ref_epoch > 0 else 0.0
+    lower_err = (last_error_text + "\n" + last_planner_text).lower()
+    has_hard_error = bool(last_error_text) or any(
+        tok in lower_err
+        for tok in ("resource_exhausted", "http 429", "quota exceeded", "exhausted your capacity", "phase 1 failed", "生图额度", "配额已用完")
+    )
+
+    return {
+        "exists": True,
+        "turn_finished": turn_finished,
+        "has_pending_subagent": has_pending,
+        "has_hard_error": has_hard_error,
+        "last_step_index": last_step_index,
+        "last_step_epoch": ref_epoch,
+        "idle_seconds": idle_seconds,
+        "planner_text": last_planner_text,
+        "error_text": last_error_text,
+    }
+
+
+def normalize_error_payload(raw: dict[str, Any], phase: str, default_stage: str) -> dict[str, Any]:
+    code = str(raw.get("code") or "AGENT_FAILED").strip().upper()
+    retry_after = str(raw.get("retryAfter") or raw.get("retry_after") or "").strip()
+    message = str(raw.get("message") or "").strip() or error_title_for_code(code)
+    detail = str(raw.get("detail") or "").strip()
+    suggestions = raw.get("suggestions")
+    if not isinstance(suggestions, list) or not suggestions:
+        suggestions = default_suggestions_for_code(code, phase, retry_after)
+    return {
+        "code": code,
+        "title": str(raw.get("title") or "").strip() or error_title_for_code(code),
+        "message": message,
+        "detail": detail,
+        "retryAfter": retry_after,
+        "stage": str(raw.get("stage") or default_stage).strip() or default_stage,
+        "recoverable": bool(raw.get("recoverable", True)),
+        "suggestions": [str(s) for s in suggestions if str(s).strip()],
+        "source": str(raw.get("source") or "agent_callback"),
+        "timestamp": str(raw.get("timestamp") or ""),
+        "localTime": str(raw.get("localTime") or ""),
+    }
+
+
+def build_feedback_payload(raw: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "event": str(raw.get("event") or ""),
+        "stage": str(raw.get("stage") or ""),
+        "code": str(raw.get("code") or ""),
+        "message": str(raw.get("message") or ""),
+        "detail": str(raw.get("detail") or ""),
+        "source": str(raw.get("source") or "agent_callback"),
+        "timestamp": str(raw.get("timestamp") or ""),
+        "localTime": str(raw.get("localTime") or ""),
+    }
+
+
+def publish_job_update(job_id: str, job: dict[str, Any] | None = None, reason: str = "update") -> None:
+    payload: dict[str, Any] = {"jobId": job_id, "reason": reason, "timestamp": utc_now_iso()}
+    if job is not None:
+        payload["job"] = job
+    EVENT_BROKER.publish("job_update", payload)
 
 
 def reserve_submission(key: str) -> Path:
@@ -361,16 +818,35 @@ def inspect_job(job_id: str, poll_ag: bool = True) -> dict[str, Any] | None:
 
     # Query Antigravity ConversationService state for the active conversation
     active_conv_id = meta.get("conversation_id")
+    current_attempt = int(meta.get("attempt", 1) or 1)
+    phase_started_epoch = float(meta.get("phase_started_epoch") or meta.get("created_epoch") or 0)
     ag_run_state = meta.get("last_run_state", "RUN_STATE_RUNNING")
     ag_summary = meta.get("last_summary", "")
     ag_update_time = meta.get("last_update_time", "")
     ag_error = None
+
+    raw_agent_status = read_agent_status(task_dir)
+    agent_status: dict[str, Any] | None = None
+    if raw_agent_status:
+        st_phase = str(raw_agent_status.get("phase") or "")
+        st_conv = str(raw_agent_status.get("conversationId") or "")
+        st_attempt = int(raw_agent_status.get("attempt") or 0)
+        st_epoch = float(raw_agent_status.get("epoch") or 0)
+        phase_ok = (not st_phase) or (st_phase == phase)
+        conv_ok = (not st_conv) or (not active_conv_id) or (st_conv == active_conv_id)
+        attempt_ok = (st_attempt == current_attempt) or (st_epoch >= phase_started_epoch - 2.0)
+        if phase_ok and conv_ok and attempt_ok:
+            agent_status = raw_agent_status
+
+    explicit_event = str(agent_status.get("event") or "") if agent_status else ""
+    explicit_terminal = explicit_event in {"failed", "cancelled"}
 
     need_poll = (
         poll_ag
         and bool(active_conv_id)
         and not site_scene_js.is_file()
         and not (phase == "draft" and draft_ready)
+        and not explicit_terminal
     )
     if need_poll:
         try:
@@ -390,9 +866,9 @@ def inspect_job(job_id: str, poll_ag: bool = True) -> dict[str, Any] | None:
             ag_error = str(exc)
 
     now_ts = datetime.now().timestamp()
-    latest_mtime = float(meta.get("phase_started_epoch") or meta.get("created_epoch") or 0)
+    latest_mtime = phase_started_epoch
     for p in task_dir.rglob("*"):
-        if p.is_file() and p.name != "job_meta.json":
+        if p.is_file() and p.name not in {"job_meta.json", "callback.json"}:
             try:
                 latest_mtime = max(latest_mtime, p.stat().st_mtime)
             except OSError:
@@ -405,8 +881,26 @@ def inspect_job(job_id: str, poll_ag: bool = True) -> dict[str, Any] | None:
             pass
     idle_seconds = max(0.0, now_ts - latest_mtime)
 
+    # Transcript fallback: detect silent worker failure or premature turn completion immediately
+    transcript_info: dict[str, Any] | None = None
+    if (
+        active_conv_id
+        and not site_scene_js.is_file()
+        and not (phase == "draft" and draft_ready)
+        and not explicit_terminal
+    ):
+        transcript_info = inspect_conversation_transcript(active_conv_id, min_epoch=phase_started_epoch)
+
     # Safety fallback in Phase 2
-    if phase == "parallax" and not site_scene_js.is_file() and ag_run_state == "RUN_STATE_IDLE" and output_mp4.is_file() and idle_seconds > 20:
+    if (
+        phase == "parallax"
+        and not site_scene_js.is_file()
+        and output_mp4.is_file()
+        and (
+            (ag_run_state == "RUN_STATE_IDLE" and idle_seconds > 20)
+            or (transcript_info and transcript_info["turn_finished"] and transcript_info["idle_seconds"] >= 3.0)
+        )
+    ):
         maybe_auto_package(task_dir)
 
     has_artwork = clean_img.is_file() or (draft_ready and (phase == "draft" or bool(meta.get("approved_version"))))
@@ -416,74 +910,210 @@ def inspect_job(job_id: str, poll_ag: bool = True) -> dict[str, Any] | None:
     has_video = output_mp4.is_file() and output_mp4.stat().st_size > 10_000
     has_site = site_scene_js.is_file()
 
-    if phase == "draft":
-        draft_label = (
-            f"原画底图生成（v{expected_draft_ver} 待确认）"
-            if draft_ready
-            else f"原画底图生成中（v{expected_draft_ver}）"
-        )
-    else:
-        approved_v = meta.get("approved_version")
-        draft_label = ("已采用上传原图" if meta.get("uploaded_image") and approved_v == 1
-                       else f"原画底图已确认{f'（v{approved_v}）' if approved_v else ''}")
+    def build_stages(draft_failed: bool = False) -> list[dict[str, Any]]:
+        if phase == "draft":
+            if draft_ready:
+                d_label = f"原画底图生成（v{expected_draft_ver} 待确认）"
+            elif draft_failed:
+                d_label = f"原画底图生成失败（v{expected_draft_ver}）"
+            else:
+                d_label = f"原画底图生成中（v{expected_draft_ver}）"
+        else:
+            approved_v = meta.get("approved_version")
+            d_label = (
+                "已采用上传原图"
+                if meta.get("uploaded_image") and approved_v == 1
+                else f"原画底图已确认{f'（v{approved_v}）' if approved_v else ''}"
+            )
+        return [
+            {"key": "artwork", "label": d_label, "done": has_artwork},
+            {"key": "prompts", "label": f"景深分层设计{f'（{planned_layers} 层）' if planned_layers else ''}", "done": has_prompts},
+            {
+                "key": "layers",
+                "label": (
+                    f"Nano Banana 3 并行 RGBA 拆层（{len(extracted_layers)}/{planned_layers}）"
+                    if planned_layers
+                    else "Nano Banana 3 并行 RGBA 拆层"
+                ),
+                "done": has_all_layers or has_verify,
+            },
+            {"key": "verify", "label": "Alpha 透明通道校验", "done": has_verify},
+            {"key": "render", "label": "60fps 2.5D 视差渲染", "done": has_video},
+            {"key": "package", "label": "壁纸站点与全平台包导出", "done": has_site},
+        ]
 
-    stages = [
-        {"key": "artwork", "label": draft_label, "done": has_artwork},
-        {"key": "prompts", "label": f"景深分层设计{f'（{planned_layers} 层）' if planned_layers else ''}", "done": has_prompts},
-        {
-            "key": "layers",
-            "label": (
-                f"Nano Banana 3 并行 RGBA 拆层（{len(extracted_layers)}/{planned_layers}）"
-                if planned_layers
-                else "Nano Banana 3 并行 RGBA 拆层"
-            ),
-            "done": has_all_layers or has_verify,
-        },
-        {"key": "verify", "label": "Alpha 透明通道校验", "done": has_verify},
-        {"key": "render", "label": "60fps 2.5D 视差渲染", "done": has_video},
-        {"key": "package", "label": "壁纸站点与全平台包导出", "done": has_site},
-    ]
-
+    stages = build_stages(draft_failed=False)
     done_count = sum(1 for s in stages if s["done"])
     waiting_subagents = False
+    error_obj: dict[str, Any] | None = None
+    feedback_obj: dict[str, Any] | None = build_feedback_payload(agent_status) if agent_status else None
+
+    def next_pending_stage() -> str:
+        return next((s["key"] for s in stages if not s["done"]), "artwork" if phase == "draft" else "package")
+
+    transcript_failed = bool(
+        transcript_info
+        and transcript_info["exists"]
+        and transcript_info["turn_finished"]
+        and not transcript_info["has_pending_subagent"]
+        and transcript_info["idle_seconds"] >= 3.0
+        and (ag_run_state == "RUN_STATE_IDLE" or transcript_info["has_hard_error"])
+    )
 
     if has_site:
         status = "completed"
         progress = 100
         active_stage = None
+        if not feedback_obj or feedback_obj.get("event") != "completed":
+            feedback_obj = {
+                "event": "completed",
+                "stage": "package",
+                "code": "OK",
+                "message": "2.5D 视差壁纸与全平台壁纸包已生成完毕。",
+                "detail": "",
+                "source": feedback_obj["source"] if feedback_obj else "studio",
+                "timestamp": feedback_obj["timestamp"] if feedback_obj else "",
+                "localTime": feedback_obj["localTime"] if feedback_obj else "",
+            }
     elif phase == "draft":
         if draft_ready:
             status = "awaiting_approval"
             progress = 18
             active_stage = None
-        elif ag_run_state == "RUN_STATE_CANCELLING":
+            if not feedback_obj or feedback_obj.get("event") not in {"draft_ready", "completed"}:
+                feedback_obj = {
+                    "event": "draft_ready",
+                    "stage": "artwork",
+                    "code": "OK",
+                    "message": f"原画底图 v{expected_draft_ver} 已生成，请审阅确认或提出修改意见。",
+                    "detail": "",
+                    "source": feedback_obj["source"] if feedback_obj else "studio",
+                    "timestamp": feedback_obj["timestamp"] if feedback_obj else "",
+                    "localTime": feedback_obj["localTime"] if feedback_obj else "",
+                }
+        elif explicit_event == "failed" and agent_status is not None:
+            status = "failed"
+            progress = 10
+            active_stage = str(agent_status.get("stage") or "artwork")
+            error_obj = normalize_error_payload(agent_status, phase="draft", default_stage=active_stage)
+            stages = build_stages(draft_failed=True)
+        elif explicit_event == "cancelled" or ag_run_state == "RUN_STATE_CANCELLING":
             status = "cancelled"
             progress = 5
             active_stage = None
+        elif transcript_failed and transcript_info is not None:
+            classified = classify_error_text(
+                transcript_info["error_text"], transcript_info["planner_text"], phase="draft"
+            )
+            det_id = f"transcript-{str(active_conv_id)[:8]}-{transcript_info['last_step_index']}"
+            rec = record_studio_event(
+                task_dir,
+                "failed",
+                phase="draft",
+                stage="artwork",
+                code=classified["code"],
+                message=classified["message"],
+                detail=classified["detail"],
+                retry_after=classified["retryAfter"],
+                recoverable=classified["recoverable"],
+                suggestions=classified["suggestions"],
+                conversation_id=str(active_conv_id or ""),
+                attempt=current_attempt,
+                source="transcript_monitor",
+                update_status_file=True,
+                event_id=det_id,
+            )
+            status = "failed"
+            progress = 10
+            active_stage = "artwork"
+            error_obj = normalize_error_payload(rec, phase="draft", default_stage="artwork")
+            feedback_obj = build_feedback_payload(rec)
+            stages = build_stages(draft_failed=True)
         elif ag_run_state == "RUN_STATE_IDLE" and idle_seconds > 240:
             status = "incomplete"
             progress = 8
             active_stage = "artwork"
+            error_obj = normalize_error_payload(
+                {
+                    "code": "TIMEOUT",
+                    "title": "原画生成长时间无响应",
+                    "message": "Antigravity 会话已空闲超过 4 分钟且未收到结果回传，可能已中途失败或中断。",
+                    "stage": "artwork",
+                    "source": "studio_watchdog",
+                },
+                phase="draft",
+                default_stage="artwork",
+            )
         else:
             status = "draft_generating"
-            waiting_subagents = ag_run_state == "RUN_STATE_IDLE"
+            waiting_subagents = (
+                ag_run_state == "RUN_STATE_IDLE"
+                or bool(transcript_info and transcript_info["has_pending_subagent"])
+            )
             progress = 10
             active_stage = "artwork"
     else:
-        if ag_run_state == "RUN_STATE_CANCELLING":
+        if explicit_event == "failed" and agent_status is not None:
+            status = "failed"
+            progress = int(round((done_count / len(stages)) * 100))
+            active_stage = str(agent_status.get("stage") or next_pending_stage())
+            error_obj = normalize_error_payload(agent_status, phase="parallax", default_stage=active_stage)
+        elif explicit_event == "cancelled" or ag_run_state == "RUN_STATE_CANCELLING":
             status = "cancelled"
             progress = int(round((done_count / len(stages)) * 100))
             active_stage = None
+        elif transcript_failed and transcript_info is not None:
+            failed_stage = next_pending_stage()
+            classified = classify_error_text(
+                transcript_info["error_text"], transcript_info["planner_text"], phase="parallax"
+            )
+            det_id = f"transcript-{str(active_conv_id)[:8]}-{transcript_info['last_step_index']}"
+            rec = record_studio_event(
+                task_dir,
+                "failed",
+                phase="parallax",
+                stage=failed_stage,
+                code=classified["code"],
+                message=classified["message"],
+                detail=classified["detail"],
+                retry_after=classified["retryAfter"],
+                recoverable=classified["recoverable"],
+                suggestions=classified["suggestions"],
+                conversation_id=str(active_conv_id or ""),
+                attempt=current_attempt,
+                source="transcript_monitor",
+                update_status_file=True,
+                event_id=det_id,
+            )
+            status = "failed"
+            progress = int(round((done_count / len(stages)) * 100))
+            active_stage = failed_stage
+            error_obj = normalize_error_payload(rec, phase="parallax", default_stage=failed_stage)
+            feedback_obj = build_feedback_payload(rec)
         elif ag_run_state == "RUN_STATE_IDLE" and done_count < len(stages) and idle_seconds > 300:
             status = "incomplete"
             progress = int(round((done_count / len(stages)) * 100))
-            active_stage = next((s["key"] for s in stages if not s["done"]), None)
+            active_stage = next_pending_stage()
+            error_obj = normalize_error_payload(
+                {
+                    "code": "TIMEOUT",
+                    "title": "制作任务长时间无响应",
+                    "message": "Antigravity 会话已空闲超过 5 分钟且未完成当前阶段，可点击重试继续。",
+                    "stage": active_stage,
+                    "source": "studio_watchdog",
+                },
+                phase="parallax",
+                default_stage=active_stage,
+            )
         else:
             status = "running"
-            waiting_subagents = ag_run_state == "RUN_STATE_IDLE"
+            waiting_subagents = (
+                ag_run_state == "RUN_STATE_IDLE"
+                or bool(transcript_info and transcript_info["has_pending_subagent"])
+            )
             layer_frac = (len(extracted_layers) / planned_layers) if planned_layers else 0.0
             progress = min(96, int(round(((done_count + (0.5 * layer_frac if not has_all_layers else 0.25)) / len(stages)) * 100)))
-            active_stage = next((s["key"] for s in stages if not s["done"]), None)
+            active_stage = next_pending_stage()
 
     scene_data = None
     if has_site:
@@ -501,9 +1131,12 @@ def inspect_job(job_id: str, poll_ag: bool = True) -> dict[str, Any] | None:
     if qa_video.is_file():
         previews["videoQa"] = f"/tasks/{job_id}/qa/qa_video_keyframes.png"
 
+    events_log = read_job_events(task_dir, limit=12)
+
     return {
         "id": job_id,
         "phase": phase,
+        "attempt": current_attempt,
         "title": meta.get("title") or "AI 视差壁纸",
         "subject": meta.get("subject") or "",
         "prompt": meta.get("prompt") or "",
@@ -526,6 +1159,11 @@ def inspect_job(job_id: str, poll_ag: bool = True) -> dict[str, Any] | None:
         "approvedVersion": meta.get("approved_version"),
         "previews": previews,
         "scene": scene_data,
+        "error": error_obj,
+        "feedback": feedback_obj,
+        "events": events_log,
+        "canRetry": status in {"failed", "incomplete", "cancelled"},
+        "canUploadDraft": phase == "draft" and status in {"failed", "incomplete", "cancelled", "awaiting_approval"},
         "deletable": True,
     }
 
@@ -557,6 +1195,7 @@ def build_draft_prompt(
     task_dir = (TASKS_DIR / job_id).resolve()
     target_path = task_dir / "drafts" / f"v{version}.png"
     py = str(PYTHON_EXE)
+    reporter = str(REPORT_SCRIPT)
 
     if base_draft_path and feedback:
         mode_block = f"""### Task: Revise Existing Base Artwork (Draft v{version})
@@ -579,13 +1218,21 @@ Call `invoke_subagent` (`TypeName: "image-generator"`) ONCE to create a breathta
 
 **IMPORTANT**: Do NOT split layers, do NOT run `verify_layers.py`, do NOT render video yet! The user wants to visually inspect and approve this base artwork first.
 
+### Mandatory Two-Way Studio Reporting Protocol
+You MUST report both **success** and **any error/block** back to Parallax Lab Studio using `report_job_event.py` BEFORE finishing your turn so the web UI updates immediately (never exit silently!):
+- On start (optional quick status):
+  `& "{py}" "{reporter}" --task-dir "{task_dir}" --event started --phase draft --stage artwork --message "正在调用 Nano Banana 3 绘制原画底图 v{version}…"`
+- **On ANY failure / quota limit (`HTTP 429` / `RESOURCE_EXHAUSTED`) / safety block / missing image** (MANDATORY — run immediately before replying!):
+  `& "{py}" "{reporter}" --task-dir "{task_dir}" --event failed --phase draft --stage artwork --code "<QUOTA_EXHAUSTED|CONTENT_BLOCKED|TOOL_ERROR|AGENT_FAILED>" --message "<简明中文失败原因>" --detail "<原始报错摘要>" --retry-after "<如有倒计时如 4h30m，无则留空>"`
+
 {mode_block}
 
-### Mandatory Save Step (Atomic PNG Save)
-Once `image-generator` replies with the saved image path, convert/save it atomically as `{target_path}` using Python so the web UI can display it immediately:
+### Mandatory Save & Success Callback Step (Atomic PNG Save)
+Once `image-generator` replies with the saved image path, convert/save it atomically as `{target_path}` using Python and immediately send the `draft_ready` callback so the web UI displays it right away:
 
 ```powershell
 & "{py}" -c "from pathlib import Path; from PIL import Image; dst = Path(r'{target_path}'); dst.parent.mkdir(parents=True, exist_ok=True); tmp = dst.with_suffix('.tmp.png'); Image.open(r'<GENERATED_IMAGE_PATH>').convert('RGB').save(tmp); tmp.replace(dst)"
+& "{py}" "{reporter}" --task-dir "{task_dir}" --event draft_ready --phase draft --stage artwork --code OK --message "原画底图 v{version} 已生成，等待审阅确认。" --artifact "draft=drafts/v{version}.png"
 ```
 
 Verify `{target_path}` exists and finish immediately.
@@ -605,6 +1252,7 @@ def build_parallax_prompt(
     task_dir = (TASKS_DIR / job_id).resolve()
     py = str(PYTHON_EXE)
     repo = str(REPO_ROOT)
+    reporter = str(REPORT_SCRIPT)
 
     fx_instruction = (
         "Choose the best atmospheric FX (`fairy_motes`, `embers`, `stars`, `rain`, or `none`) matching the scene mood."
@@ -613,6 +1261,13 @@ def build_parallax_prompt(
     )
 
     return f"""You are executing **Phase 2 (Approved Artwork → Full 2.5D Parallax Wallpaper Production)** for Parallax Lab job `{job_id}`.
+
+### Mandatory Two-Way Studio Reporting Protocol
+Report key milestones, completion, and **ANY failure** back to Parallax Lab Studio using `report_job_event.py` so the web UI stays in sync in real time (never stop silently on error!):
+- Milestone updates (after planning, layer extraction, render):
+  `& "{py}" "{reporter}" --task-dir "{task_dir}" --event progress --phase parallax --stage "<prompts|layers|verify|render|package>" --message "<当前阶段中文说明>"`
+- **On ANY failure / quota limit (`HTTP 429` / `RESOURCE_EXHAUSTED`) / script error / missing layer** (MANDATORY before ending turn!):
+  `& "{py}" "{reporter}" --task-dir "{task_dir}" --event failed --phase parallax --stage "<prompts|layers|verify|render|package>" --code "<QUOTA_EXHAUSTED|CONTENT_BLOCKED|SCRIPT_ERROR|TOOL_ERROR|AGENT_FAILED>" --message "<简明中文失败原因>" --detail "<原始报错摘要>" --retry-after "<如有倒计时如 4h30m，无则留空>"`
 
 ### Approved Source Artwork & Settings
 - **Approved Base Image (DO NOT regenerate base artwork!)**: `{approved_image}`
@@ -628,6 +1283,7 @@ First read `{repo}\\SKILL.md` and `{repo}\\references\\prompting-and-depth-guide
 
 1. **Initialize Task from Approved Image**:
    `& "{py}" "{repo}\\scripts\\init_task.py" --image "{approved_image}" --base-dir "{TASKS_DIR}" --timestamp "{job_id}"`
+   `& "{py}" "{reporter}" --task-dir "{task_dir}" --event started --phase parallax --stage prompts --message "已锁定原画底图，正在分析景深层次结构…"`
 
 2. **Dynamic Depth Analysis & Prompt Saving (True 2.5D Depth Rules!)**:
    Visually inspect `{task_dir}\\original_clean.png`, choose the cleanest real depth planes (**typically 5 layers** for scenic/aerial/city scenes, or 4–5 layers for portraits), and save BOTH `{task_dir}\\prompts.md` and `{task_dir}\\prompts.json`.
@@ -636,15 +1292,20 @@ First read `{repo}\\SKILL.md` and `{repo}\\references\\prompting-and-depth-guide
      - Ensure at least one midground overlap plane (`L3`: drifting clouds, holographic rings, foliage, architecture, or mist) passes behind/around the hero subject to provide strong visual parallax anchors.
      - Keep the **Hero Subject** cleanly forward at **`z = 720–840`** (never buried at `z >= 960` behind faint corner particles that steal the parallax range!).
      - Place near foreground framing elements (petals, leaves, wind ribbons, bokeh, railings) at **`z = 520–600`**.
+   Report progress:
+   `& "{py}" "{reporter}" --task-dir "{task_dir}" --event progress --phase parallax --stage layers --message "已完成景深分层规划，正在并行拆解原生 RGBA 图层…"`
 
 3. **Parallel Native RGBA Layer Extraction**:
    Launch one `invoke_subagent` (`TypeName: "image-generator"`) per layer IN PARALLEL using `{task_dir}\\original_clean.png` as the pixel-locked reference and exact aspect ratio `{aspect_ratio}`.
    NEVER mention green screen or solid-color fallback; strictly request 100% true transparent alpha PNGs for `L2..LN`.
    Save layers as `{task_dir}\\layers\\L1.png` .. `LN.png` (convert `.jpg` to `.png` if L1 is JPEG).
+   If `image-generator` fails (e.g. quota exhausted / HTTP 429 / blocked), immediately report via `report_job_event.py --event failed --phase parallax --stage layers ...` and stop cleanly.
 
 4. **Alpha & Alignment Verification**:
    `& "{py}" "{repo}\\scripts\\verify_layers.py" --task-dir "{task_dir}"`
    Visually inspect `{task_dir}\\qa\\qa_layers_composite.png` to confirm crisp RGBA transparency and painter's order.
+   Report progress:
+   `& "{py}" "{reporter}" --task-dir "{task_dir}" --event progress --phase parallax --stage render --message "Alpha 通道校验通过，正在执行 60fps 2.5D 透视渲染…"`
 
 5. **60fps 2.5D Parallax Video Render + Automatic Multi-Z Fine-Grained Element Splitting**:
    Write `{task_dir}\\scene_config.json` with `width: {width}`, `height: {height}`, `fps: 60`, `duration: 8.0`, `output_name: "parallax_25d_60fps.mp4"`, and dramatic depth contrast:
@@ -671,8 +1332,9 @@ First read `{repo}\\SKILL.md` and `{repo}\\references\\prompting-and-depth-guide
 6. **Export Web Studio Scene & Offline Wallpapers (CRITICAL — the web page polls for this!)**:
    `& "{py}" "{repo}\\scripts\\build_wallpaper_site.py" --task "{task_dir}" --profile "{task_dir}\\profile.json" --out "{task_dir}\\output\\site"`
 
-7. **Finish**:
-   Confirm `{task_dir}\\output\\site\\scene.js`, `lively-wallpaper.zip`, `wallpaper.html`, `wallpaper.jpg`, and `scene.mp4` all exist.
+7. **Finish & Send Completion Callback**:
+   Confirm `{task_dir}\\output\\site\\scene.js`, `lively-wallpaper.zip`, `wallpaper.html`, `wallpaper.jpg`, and `scene.mp4` all exist, then run:
+   `& "{py}" "{reporter}" --task-dir "{task_dir}" --event completed --phase parallax --stage package --code OK --message "2.5D 视差壁纸制作完成，已导出全部平台壁纸包。"`
 """
 
 
@@ -702,10 +1364,18 @@ def safe_resolve_under(base: Path, rel_parts: list[str]) -> Path | None:
 
 
 class StudioHandler(BaseHTTPRequestHandler):
-    server_version = "ParallaxLabStudio/1.1"
+    server_version = "ParallaxLabStudio/1.2"
 
     def log_message(self, fmt: str, *args: Any) -> None:
         sys.stderr.write(f"[studio] {self.address_string()} - {fmt % args}\n")
+
+    def studio_base_url(self) -> str:
+        if STUDIO_BASE_URL:
+            return STUDIO_BASE_URL
+        host, port = self.server.server_address[:2]
+        if host in ("", "0.0.0.0", "::"):
+            host = "127.0.0.1"
+        return f"http://{host}:{port}"
 
     def send_json(self, status: int, data: Any) -> None:
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
@@ -746,9 +1416,44 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(data)
 
+    def handle_sse_events(self) -> None:
+        self.close_connection = True
+        self.send_response(HTTPStatus.OK)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.send_header("X-Accel-Buffering", "no")
+        self.end_headers()
+
+        q = EVENT_BROKER.subscribe()
+        try:
+            self.wfile.write(b'event: ready\ndata: {"ok": true}\n\n')
+            self.wfile.flush()
+            while True:
+                try:
+                    item = q.get(timeout=15.0)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if item is None:
+                    break
+                event_name, payload = item
+                msg = f"event: {event_name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n".encode("utf-8")
+                self.wfile.write(msg)
+                self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            pass
+        finally:
+            EVENT_BROKER.unsubscribe(q)
+
     def do_GET(self) -> None:
         parsed = urllib.parse.urlsplit(self.path)
         path = urllib.parse.unquote(parsed.path)
+
+        if path == "/api/events":
+            self.handle_sse_events()
+            return
 
         if path == "/api/status":
             cfg = get_ag_config()
@@ -918,6 +1623,12 @@ class StudioHandler(BaseHTTPRequestHandler):
             aspect_ratio=aspect_ratio,
             version=1,
         )
+        cb_token = secrets.token_hex(16)
+        write_callback_config(
+            task_dir,
+            {"callback_token": cb_token, "phase": "draft", "attempt": 1},
+            base_url=self.studio_base_url(),
+        )
         try:
             conv_id = self.dispatch_conversation(
                 title=f"Parallax Lab 原画 v1 · {title or user_prompt[:16]}",
@@ -932,6 +1643,8 @@ class StudioHandler(BaseHTTPRequestHandler):
         meta = {
             "job_id": job_id,
             "phase": "draft",
+            "attempt": 1,
+            "callback_token": cb_token,
             "expected_draft_version": 1,
             "draft_notes": [{"version": 1, "feedback": "初版原画", "created_at": now.strftime("%H:%M:%S")}],
             "title": title or user_prompt[:16],
@@ -948,7 +1661,19 @@ class StudioHandler(BaseHTTPRequestHandler):
             "last_run_state": "RUN_STATE_RUNNING",
         }
         write_job_meta(meta_path, meta)
-        self.send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": inspect_job(job_id, poll_ag=False)})
+        record_studio_event(
+            task_dir,
+            "started",
+            phase="draft",
+            stage="artwork",
+            message="已派发给 Antigravity，正在绘制原画底图 v1…",
+            conversation_id=conv_id,
+            attempt=1,
+            source="studio",
+        )
+        job_info = inspect_job(job_id, poll_ag=False)
+        publish_job_update(job_id, job_info, reason="created")
+        self.send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job_info})
 
     def handle_revise_draft(self, job_id: str) -> None:
         task_dir = TASKS_DIR / job_id
@@ -980,6 +1705,7 @@ class StudioHandler(BaseHTTPRequestHandler):
         base_draft = next((d for d in drafts if d["version"] == req_ver), drafts[-1])
         base_path = (task_dir / "drafts" / base_draft["file"]).resolve()
         next_ver = max(d["version"] for d in drafts) + 1
+        next_attempt = int(meta.get("attempt", 1) or 1) + 1
 
         revise_prompt = build_draft_prompt(
             job_id=job_id,
@@ -988,6 +1714,13 @@ class StudioHandler(BaseHTTPRequestHandler):
             version=next_ver,
             base_draft_path=base_path,
             feedback=feedback,
+        )
+        clear_agent_status(task_dir)
+        ensure_callback_token(meta)
+        write_callback_config(
+            task_dir,
+            {**meta, "phase": "draft", "attempt": next_attempt},
+            base_url=self.studio_base_url(),
         )
         try:
             conv_id = self.dispatch_conversation(
@@ -1002,8 +1735,16 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         now = datetime.now()
         notes = list(meta.get("draft_notes") or [])
-        notes.append({"version": next_ver, "feedback": feedback, "created_at": now.strftime("%H:%M:%S")})
+        notes.append(
+            {
+                "version": next_ver,
+                "base_version": base_draft["version"],
+                "feedback": feedback,
+                "created_at": now.strftime("%H:%M:%S"),
+            }
+        )
         meta["phase"] = "draft"
+        meta["attempt"] = next_attempt
         meta["expected_draft_version"] = next_ver
         meta["draft_notes"] = notes
         meta["conversation_id"] = conv_id
@@ -1011,8 +1752,19 @@ class StudioHandler(BaseHTTPRequestHandler):
         meta["last_run_state"] = "RUN_STATE_RUNNING"
         meta["last_update_time"] = ""
         write_job_meta(meta_path, meta)
-
-        self.send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": inspect_job(job_id, poll_ag=False)})
+        record_studio_event(
+            task_dir,
+            "started",
+            phase="draft",
+            stage="artwork",
+            message=f"已派发给 Antigravity，正在基于 v{base_draft['version']} 修改原画 v{next_ver}…",
+            conversation_id=conv_id,
+            attempt=next_attempt,
+            source="studio",
+        )
+        job_info = inspect_job(job_id, poll_ag=False)
+        publish_job_update(job_id, job_info, reason="revise")
+        self.send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job_info})
 
     def handle_approve_draft(self, job_id: str) -> None:
         try:
@@ -1051,6 +1803,15 @@ class StudioHandler(BaseHTTPRequestHandler):
         if isinstance(payload.get("fx"), str) and payload["fx"].strip() in ALLOWED_FX:
             meta["fx"] = payload["fx"].strip()
 
+        next_attempt = int(meta.get("attempt", 0) or 0) + 1
+        ensure_callback_token(meta)
+        clear_agent_status(task_dir)
+        write_callback_config(
+            task_dir,
+            {**meta, "phase": "parallax", "attempt": next_attempt},
+            base_url=self.studio_base_url(),
+        )
+
         parallax_prompt = build_parallax_prompt(
             job_id=job_id,
             user_prompt=meta.get("prompt") or "",
@@ -1075,6 +1836,7 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         now = datetime.now()
         meta["phase"] = "parallax"
+        meta["attempt"] = next_attempt
         meta["approved_version"] = chosen["version"]
         meta["approved_image"] = str(approved_path)
         meta["conversation_id"] = conv_id
@@ -1082,8 +1844,271 @@ class StudioHandler(BaseHTTPRequestHandler):
         meta["last_run_state"] = "RUN_STATE_RUNNING"
         meta["last_update_time"] = ""
         write_job_meta(meta_path, meta)
+        record_studio_event(
+            task_dir,
+            "started",
+            phase="parallax",
+            stage="prompts",
+            message=f"已锁定原画 v{chosen['version']}，Antigravity 开始景深拆层与 60fps 2.5D 渲染…",
+            conversation_id=conv_id,
+            attempt=next_attempt,
+            source="studio",
+        )
+        job_info = inspect_job(job_id, poll_ag=False)
+        publish_job_update(job_id, job_info, reason="approve")
+        self.send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job_info})
 
-        self.send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": inspect_job(job_id, poll_ag=False)})
+    def handle_job_event(self, job_id: str) -> None:
+        task_dir = TASKS_DIR / job_id
+        meta_path = task_dir / "job_meta.json"
+        if not meta_path.is_file():
+            self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "任务不存在"})
+            return
+        try:
+            payload = self.read_json_body()
+        except Exception as exc:
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"JSON 解析失败: {exc}"})
+            return
+
+        event = str(payload.get("event") or "").strip().lower()
+        if event not in VALID_CALLBACK_EVENTS:
+            self.send_json(
+                HTTPStatus.BAD_REQUEST,
+                {"ok": False, "error": f"无效事件类型: {event!r}"},
+            )
+            return
+
+        with JOB_LOCKS[hash(job_id) % len(JOB_LOCKS)]:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            expected_token = str(meta.get("callback_token") or "").strip()
+            provided_token = (
+                str(self.headers.get("X-Parallax-Callback-Token") or "").strip()
+                or str(payload.get("token") or "").strip()
+            )
+            if expected_token and not hmac.compare_digest(expected_token, provided_token):
+                self.send_json(HTTPStatus.FORBIDDEN, {"ok": False, "error": "无效的回调令牌"})
+                return
+
+            phase = str(payload.get("phase") or meta.get("phase") or "draft").strip()
+            stage = str(payload.get("stage") or "").strip()
+            code = str(payload.get("code") or ("OK" if event in {"draft_ready", "completed"} else ("FAILED" if event == "failed" else ""))).strip()
+            message = str(payload.get("message") or "").strip()
+            detail = str(payload.get("detail") or "").strip()
+            retry_after = str(payload.get("retryAfter") or payload.get("retry_after") or "").strip()
+            suggestions = payload.get("suggestions") if isinstance(payload.get("suggestions"), list) else []
+            recoverable = bool(payload.get("recoverable", True))
+            conv_id = str(payload.get("conversationId") or meta.get("conversation_id") or "").strip()
+            attempt = int(payload.get("attempt") or meta.get("attempt") or 1)
+            event_id = str(payload.get("eventId") or "").strip() or uuid.uuid4().hex[:16]
+
+            # If message is sparse on a failure, enrich with smart classification
+            if event == "failed" and (not code or code == "FAILED" or not retry_after):
+                classified = classify_error_text(detail, message, phase=phase)
+                if not code or code == "FAILED":
+                    code = classified["code"]
+                if not retry_after:
+                    retry_after = classified["retryAfter"]
+                if not message:
+                    message = classified["message"]
+                if not suggestions:
+                    suggestions = classified["suggestions"]
+
+            rec = record_studio_event(
+                task_dir,
+                event,
+                phase=phase,
+                stage=stage,
+                code=code,
+                message=message,
+                detail=detail,
+                retry_after=retry_after,
+                recoverable=recoverable,
+                suggestions=[str(s) for s in suggestions if str(s).strip()],
+                conversation_id=conv_id,
+                attempt=attempt,
+                source=str(payload.get("source") or "agent_callback"),
+                update_status_file=True,
+                event_id=event_id,
+            )
+
+            if event in {"failed", "cancelled", "draft_ready", "completed"}:
+                meta["last_run_state"] = "RUN_STATE_IDLE"
+                meta["last_update_time"] = rec["timestamp"]
+                write_job_meta(meta_path, meta)
+
+        job_info = inspect_job(job_id, poll_ag=False)
+        publish_job_update(job_id, job_info, reason=event)
+        self.send_json(HTTPStatus.OK, {"ok": True, "event": rec, "job": job_info})
+
+    def handle_retry_job(self, job_id: str) -> None:
+        task_dir = TASKS_DIR / job_id
+        meta_path = task_dir / "job_meta.json"
+        if not meta_path.is_file():
+            self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "任务不存在"})
+            return
+
+        cfg = get_ag_config()
+        if not cfg["ls_address"] or not cfg["csrf_token"]:
+            self.send_json(
+                HTTPStatus.SERVICE_UNAVAILABLE,
+                {"ok": False, "error": "当前服务未连接到 Antigravity 环境，无法重试。"},
+            )
+            return
+
+        with JOB_LOCKS[hash(job_id) % len(JOB_LOCKS)]:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            phase = meta.get("phase") or "draft"
+            next_attempt = int(meta.get("attempt", 1) or 1) + 1
+            ensure_callback_token(meta)
+            clear_agent_status(task_dir)
+            write_callback_config(
+                task_dir,
+                {**meta, "phase": phase, "attempt": next_attempt},
+                base_url=self.studio_base_url(),
+            )
+
+            if phase == "draft":
+                expected_ver = int(meta.get("expected_draft_version", 1) or 1)
+                drafts = scan_drafts(task_dir, job_id, meta)
+                base_path: Path | None = None
+                feedback = ""
+                if expected_ver > 1 and drafts:
+                    notes = list(meta.get("draft_notes") or [])
+                    note_match = next((n for n in reversed(notes) if int(n.get("version", 0)) == expected_ver), None)
+                    base_ver = note_match.get("base_version") if note_match else None
+                    base_draft = next((d for d in drafts if d["version"] == base_ver), drafts[-1])
+                    base_path = (task_dir / "drafts" / base_draft["file"]).resolve()
+                    feedback = str((note_match or {}).get("feedback") or "").strip()
+                retry_prompt = build_draft_prompt(
+                    job_id=job_id,
+                    user_prompt=meta.get("prompt") or "",
+                    aspect_ratio=meta.get("aspect_ratio") or "9:16",
+                    version=expected_ver,
+                    base_draft_path=base_path,
+                    feedback=feedback,
+                )
+                conv_title = f"Parallax Lab 重试原画 v{expected_ver} · {meta.get('title', '')[:14]}"
+                tag = "wallpaper-draft-retry"
+                stage = "artwork"
+                msg = f"已重新派发原画底图 v{expected_ver}（第 {next_attempt} 次尝试）…"
+            else:
+                approved_raw = str(meta.get("approved_image") or "").strip()
+                approved_path = Path(approved_raw) if approved_raw else None
+                if not approved_path or not approved_path.is_file():
+                    drafts = scan_drafts(task_dir, job_id, meta)
+                    if not drafts:
+                        self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "找不到已确认的原画底图，无法重试制作。"})
+                        return
+                    approved_path = (task_dir / "drafts" / drafts[-1]["file"]).resolve()
+                retry_prompt = build_parallax_prompt(
+                    job_id=job_id,
+                    user_prompt=meta.get("prompt") or "",
+                    title=meta.get("title") or "",
+                    subject=meta.get("subject") or "",
+                    aspect_ratio=meta.get("aspect_ratio") or "9:16",
+                    fx=meta.get("fx") or "auto",
+                    approved_image=approved_path,
+                )
+                conv_title = f"Parallax Lab 重试 2.5D 制作 · {meta.get('title', '')[:14]}"
+                tag = "wallpaper-parallax-retry"
+                stage = "prompts"
+                msg = f"已重新派发 2.5D 拆层与渲染任务（第 {next_attempt} 次尝试）…"
+
+            try:
+                conv_id = self.dispatch_conversation(
+                    title=conv_title,
+                    model=meta.get("model") or "pro",
+                    prompt_text=retry_prompt,
+                    tag=tag,
+                )
+            except Exception as exc:
+                self.send_json(HTTPStatus.BAD_GATEWAY, {"ok": False, "error": str(exc)})
+                return
+
+            now = datetime.now()
+            meta["attempt"] = next_attempt
+            meta["conversation_id"] = conv_id
+            meta["phase_started_epoch"] = now.timestamp()
+            meta["last_run_state"] = "RUN_STATE_RUNNING"
+            meta["last_update_time"] = ""
+            write_job_meta(meta_path, meta)
+            record_studio_event(
+                task_dir,
+                "started",
+                phase=phase,
+                stage=stage,
+                message=msg,
+                conversation_id=conv_id,
+                attempt=next_attempt,
+                source="studio",
+            )
+            job_info = inspect_job(job_id, poll_ag=False)
+
+        publish_job_update(job_id, job_info, reason="retry")
+        self.send_json(HTTPStatus.ACCEPTED, {"ok": True, "job": job_info})
+
+    def handle_upload_draft(self, job_id: str) -> None:
+        task_dir = TASKS_DIR / job_id
+        meta_path = task_dir / "job_meta.json"
+        if not meta_path.is_file():
+            self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "任务不存在"})
+            return
+        try:
+            payload = self.read_json_body()
+        except Exception as exc:
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": f"JSON 解析失败: {exc}"})
+            return
+
+        image_data_url = payload.get("imageDataUrl")
+        if not isinstance(image_data_url, str) or not image_data_url.strip():
+            self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": "请先选择一张本地图片。"})
+            return
+        start_prod = bool(payload.get("startProduction", False))
+
+        with JOB_LOCKS[hash(job_id) % len(JOB_LOCKS)]:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            if meta.get("phase") != "draft":
+                self.send_json(HTTPStatus.CONFLICT, {"ok": False, "error": "此任务已进入制作阶段，无法替换草稿。"})
+                return
+            drafts = scan_drafts(task_dir, job_id, meta)
+            next_ver = (max(d["version"] for d in drafts) + 1) if drafts else 1
+            try:
+                saved_path = save_uploaded_image(task_dir / "drafts", image_data_url, stem=f"v{next_ver}")
+            except Exception as exc:
+                self.send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "error": str(exc)})
+                return
+
+            now = datetime.now()
+            notes = list(meta.get("draft_notes") or [])
+            notes.append({"version": next_ver, "feedback": "用户上传本地原图", "created_at": now.strftime("%H:%M:%S")})
+            meta["expected_draft_version"] = next_ver
+            meta["draft_notes"] = notes
+            meta["uploaded_image"] = str(saved_path)
+            meta["last_run_state"] = "RUN_STATE_IDLE"
+            meta["last_update_time"] = utc_now_iso()
+            clear_agent_status(task_dir)
+            write_job_meta(meta_path, meta)
+            record_studio_event(
+                task_dir,
+                "draft_ready",
+                phase="draft",
+                stage="artwork",
+                code="OK",
+                message=f"已上传本地原图作为 v{next_ver}，可直接审阅或开始制作 2.5D 壁纸。",
+                conversation_id=str(meta.get("conversation_id") or ""),
+                attempt=int(meta.get("attempt", 1) or 1),
+                source="user_upload",
+                update_status_file=True,
+            )
+
+            if start_prod:
+                self.start_production(job_id, {"version": next_ver})
+                return
+
+            job_info = inspect_job(job_id, poll_ag=False)
+
+        publish_job_update(job_id, job_info, reason="upload_draft")
+        self.send_json(HTTPStatus.OK, {"ok": True, "job": job_info})
 
     def handle_update_scene_layers(self, scene_id: str) -> None:
         if not JOB_ID_RE.match(scene_id):
@@ -1341,6 +2366,7 @@ class StudioHandler(BaseHTTPRequestHandler):
             self.send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"ok": False, "error": f"删除失败：{exc}"})
             return
 
+        EVENT_BROKER.publish("job_deleted", {"jobId": job_id, "timestamp": utc_now_iso()})
         self.send_json(
             HTTPStatus.OK,
             {
@@ -1366,6 +2392,21 @@ class StudioHandler(BaseHTTPRequestHandler):
 
         if path == "/api/generate":
             self.handle_create_draft()
+            return
+
+        m_events = re.match(r"^/api/jobs/([^/]+)/events$", path)
+        if m_events and JOB_ID_RE.match(m_events.group(1)):
+            self.handle_job_event(m_events.group(1))
+            return
+
+        m_retry = re.match(r"^/api/jobs/([^/]+)/retry$", path)
+        if m_retry and JOB_ID_RE.match(m_retry.group(1)):
+            self.handle_retry_job(m_retry.group(1))
+            return
+
+        m_upload_draft = re.match(r"^/api/jobs/([^/]+)/upload-draft$", path)
+        if m_upload_draft and JOB_ID_RE.match(m_upload_draft.group(1)):
+            self.handle_upload_draft(m_upload_draft.group(1))
             return
 
         m_revise = re.match(r"^/api/jobs/([^/]+)/revise$", path)
@@ -1398,7 +2439,69 @@ class StudioHandler(BaseHTTPRequestHandler):
         self.send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "Unknown API endpoint"})
 
 
+def _job_fingerprint(info: dict[str, Any]) -> tuple[Any, ...]:
+    err = info.get("error") or {}
+    fb = info.get("feedback") or {}
+    events = info.get("events") or []
+    last_ev_id = events[-1].get("eventId") if events else ""
+    return (
+        info.get("status"),
+        info.get("phase"),
+        info.get("progress"),
+        info.get("activeStage"),
+        len(info.get("drafts") or []),
+        err.get("code"),
+        err.get("message"),
+        fb.get("event"),
+        fb.get("message"),
+        last_ev_id,
+    )
+
+
+def start_job_watcher(stop_event: threading.Event, interval: float = 2.0) -> threading.Thread:
+    """Watch active jobs for file-drop callbacks, artifacts, and transcript errors, pushing SSE updates."""
+
+    def _watch() -> None:
+        snapshots: dict[str, tuple[Any, ...]] = {}
+        last_poll: dict[str, float] = {}
+        while not stop_event.wait(interval):
+            if not TASKS_DIR.is_dir():
+                continue
+            now = time.monotonic()
+            try:
+                job_dirs = sorted(
+                    [p for p in TASKS_DIR.iterdir() if p.is_dir() and (p / "job_meta.json").is_file()],
+                    key=lambda p: p.name,
+                    reverse=True,
+                )[:8]
+            except OSError:
+                continue
+            for task_dir in job_dirs:
+                job_id = task_dir.name
+                try:
+                    prev_fp = snapshots.get(job_id)
+                    # Only call GetConversation every ~4s for jobs that are not yet terminal
+                    is_prev_terminal = prev_fp is not None and prev_fp[0] in {"completed", "failed", "cancelled"}
+                    do_poll = (not is_prev_terminal) and (now - last_poll.get(job_id, 0.0) >= 4.0)
+                    info = inspect_job(job_id, poll_ag=do_poll)
+                    if do_poll:
+                        last_poll[job_id] = now
+                    if not info:
+                        continue
+                    fp = _job_fingerprint(info)
+                    if prev_fp is not None and fp != prev_fp:
+                        publish_job_update(job_id, info, reason="watcher")
+                    snapshots[job_id] = fp
+                except Exception as exc:
+                    sys.stderr.write(f"[studio] watcher error for {job_id}: {exc}\n")
+
+    t = threading.Thread(target=_watch, name="parallax-job-watcher", daemon=True)
+    t.start()
+    return t
+
+
 def main() -> None:
+    global STUDIO_BASE_URL
     parser = argparse.ArgumentParser(description="Start Parallax Lab Studio server with Antigravity bridge.")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8787, help="Bind port (default: 8787)")
@@ -1407,13 +2510,20 @@ def main() -> None:
     cfg = get_ag_config()
     connected = bool(cfg["ls_address"] and cfg["csrf_token"])
     server = ThreadingHTTPServer((args.host, args.port), StudioHandler)
-    print(f"Parallax Lab Studio running at http://{args.host}:{args.port}/", flush=True)
+    actual_host = "127.0.0.1" if args.host in ("", "0.0.0.0", "::") else args.host
+    STUDIO_BASE_URL = f"http://{actual_host}:{server.server_port}"
+    stop_watcher = threading.Event()
+    start_job_watcher(stop_watcher, interval=2.0)
+
+    print(f"Parallax Lab Studio running at {STUDIO_BASE_URL}/", flush=True)
     print(f"Antigravity bridge: {'CONNECTED' if connected else 'OFFLINE (static preview only)'}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
     finally:
+        stop_watcher.set()
+        EVENT_BROKER.close_all()
         server.server_close()
 
 

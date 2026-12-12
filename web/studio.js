@@ -26,7 +26,8 @@ const symbols = {
   refresh: '<path d="M21 12a9 9 0 1 1-2.64-6.36L21 8m0-5v5h-5"/>',
   trash: '<path d="M3 6h18m-2 0v14a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V6m3 0V4a2 2 0 0 1 2-2h4a2 2 0 0 1 2 2v2"/>',
   sliders: '<path d="M4 21v-7m0-4V3m8 18v-9m0-4V3m8 18v-5m0-4V3M2 14h4m4-6h4m4 8h4"/>',
-  scissors: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>'
+  scissors: '<circle cx="6" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M20 4 8.12 15.88M14.47 14.48 20 20M8.12 8.12 12 12"/>',
+  alert: '<circle cx="12" cy="12" r="9"/><path d="M12 8v5m0 3.2h.01"/>'
 };
 
 function icon(name) {
@@ -73,6 +74,25 @@ const genSubmitText = $('#gen-submit-text');
 const genCopy = $('#gen-copy');
 const genMessage = $('#gen-message');
 const monitorOpenWork = $('#monitor-open-work');
+const monitorLiveNote = $('#monitor-live-note');
+const monitorLiveNoteText = $('#monitor-live-note-text');
+const monitorError = $('#monitor-error');
+const monitorErrorTitle = $('#monitor-error-title');
+const monitorErrorCode = $('#monitor-error-code');
+const monitorErrorTimer = $('#monitor-error-timer');
+const monitorErrorMsg = $('#monitor-error-msg');
+const monitorErrorTips = $('#monitor-error-tips');
+const monitorErrorDetailWrap = $('#monitor-error-detail-wrap');
+const monitorErrorDetail = $('#monitor-error-detail');
+const monitorRetryBtn = $('#monitor-retry-btn');
+const monitorRetryText = $('#monitor-retry-text');
+const monitorUploadDraftBtn = $('#monitor-upload-draft-btn');
+const monitorUploadDraftText = $('#monitor-upload-draft-text');
+const monitorUploadDraftFile = $('#monitor-upload-draft-file');
+const monitorDoneText = $('#monitor-done-text');
+const monitorEvents = $('#monitor-events');
+const monitorEventsCount = $('#monitor-events-count');
+const monitorEventsList = $('#monitor-events-list');
 const draftReviewBox = $('#draft-review');
 const draftVersionsEl = $('#draft-versions');
 const draftPreviewImg = $('#draft-preview-img');
@@ -135,6 +155,9 @@ let selectedDraftVersion = null;
 let lastDraftCount = 0;
 let lastCompletedScene = null;
 let pollTimer = null;
+let eventSource = null;
+let sseConnected = false;
+const notifiedStates = new Map();
 let uploadedDataUrl = null;
 let submitting = false;
 let readingImage = false;
@@ -1103,22 +1126,122 @@ function renderDraftReview(job) {
     : '按意见重新生成原画';
 }
 
-function setMonitorProgress(value, running = false) {
+function setMonitorProgress(value, running = false, isError = false) {
   const fill = $('#monitor-progress');
   const percent = Math.max(0, Math.min(100, Number(value) || 0));
   fill.style.width = `${percent}%`;
-  fill.classList.toggle('is-running', running);
+  fill.classList.toggle('is-running', running && !isError);
+  fill.classList.toggle('is-error', isError);
   fill.parentElement.setAttribute('aria-valuenow', String(percent));
+}
+
+function eventLabelMeta(eventName) {
+  switch (eventName) {
+    case 'started':
+      return { text: '开始', cls: 'is-live' };
+    case 'progress':
+      return { text: '进度', cls: 'is-live' };
+    case 'draft_ready':
+      return { text: '底图就绪', cls: 'is-ok' };
+    case 'completed':
+      return { text: '完成', cls: 'is-ok' };
+    case 'failed':
+      return { text: '失败', cls: 'is-error' };
+    case 'cancelled':
+      return { text: '已取消', cls: 'is-error' };
+    default:
+      return { text: eventName || '状态', cls: '' };
+  }
+}
+
+function renderJobEvents(job) {
+  if (!monitorEvents || !monitorEventsList || !monitorEventsCount) return;
+  const events = Array.isArray(job.events) ? job.events : [];
+  monitorEvents.hidden = events.length === 0;
+  if (events.length === 0) return;
+  monitorEventsCount.textContent = `${events.length} 条`;
+  monitorEventsList.innerHTML = '';
+  events
+    .slice()
+    .reverse()
+    .slice(0, 10)
+    .forEach((ev) => {
+      const li = document.createElement('li');
+      const timeStr = (ev.localTime || '').split(' ').pop() || '--:--:--';
+      const tag = eventLabelMeta(ev.event);
+      li.innerHTML =
+        '<span class="event-time"></span>' +
+        `<span class="event-tag ${tag.cls}"></span>` +
+        '<span class="event-msg"></span>';
+      li.querySelector('.event-time').textContent = timeStr;
+      li.querySelector('.event-tag').textContent = tag.text;
+      li.querySelector('.event-msg').textContent =
+        ev.message || ev.code || ev.stage || ev.event;
+      monitorEventsList.append(li);
+    });
+}
+
+function renderJobErrorPanel(job) {
+  if (!monitorError) return;
+  const hasError =
+    (job.status === 'failed' || job.status === 'incomplete') && Boolean(job.error);
+  monitorError.hidden = !hasError;
+  if (!hasError) return;
+
+  const err = job.error;
+  monitorErrorTitle.textContent = err.title || '生成失败';
+  if (err.code) {
+    monitorErrorCode.textContent = err.code;
+    monitorErrorCode.hidden = false;
+  } else {
+    monitorErrorCode.hidden = true;
+  }
+  if (err.retryAfter) {
+    monitorErrorTimer.textContent = `预计 ${err.retryAfter} 后重置`;
+    monitorErrorTimer.hidden = false;
+  } else {
+    monitorErrorTimer.hidden = true;
+  }
+  monitorErrorMsg.textContent = err.message || 'Antigravity 执行未能完成。';
+
+  const tips = Array.isArray(err.suggestions) ? err.suggestions.filter(Boolean) : [];
+  monitorErrorTips.innerHTML = '';
+  monitorErrorTips.hidden = tips.length === 0;
+  tips.forEach((tip) => {
+    const li = document.createElement('li');
+    li.textContent = tip;
+    monitorErrorTips.append(li);
+  });
+
+  if (err.detail && err.detail !== err.message) {
+    monitorErrorDetail.textContent = err.detail;
+    monitorErrorDetailWrap.hidden = false;
+  } else {
+    monitorErrorDetailWrap.hidden = true;
+  }
+
+  if (monitorRetryBtn) {
+    monitorRetryBtn.hidden = !job.canRetry;
+    monitorRetryBtn.disabled = !studioConnected;
+    monitorRetryText.textContent = '重试当前步骤';
+  }
+  if (monitorUploadDraftBtn) {
+    monitorUploadDraftBtn.hidden = !job.canUploadDraft;
+    monitorUploadDraftBtn.disabled = !serverOnline;
+    monitorUploadDraftText.textContent = '改用本地图片继续';
+  }
 }
 
 function renderJobState(job) {
   if (!job) return;
   activeJob = job;
+  const isRunning = job.status === 'running' || job.status === 'draft_generating';
+  const isError = job.status === 'failed';
   $('#monitor-title').textContent = job.title || 'AI 视差壁纸';
-  setMonitorProgress(job.progress, job.status === 'running' || job.status === 'draft_generating');
+  setMonitorProgress(job.progress, isRunning, isError);
 
   const badge = $('#monitor-badge');
-  badge.classList.remove('is-running', 'is-done', 'is-warn');
+  badge.classList.remove('is-running', 'is-done', 'is-warn', 'is-error');
   if (job.status === 'completed') {
     badge.textContent = '已完成 100%';
     badge.classList.add('is-done');
@@ -1134,21 +1257,31 @@ function renderJobState(job) {
       ? `生图拆层中 ${job.progress || 0}%`
       : `生成中 ${job.progress || 0}%`;
     badge.classList.add('is-running');
+  } else if (job.status === 'failed') {
+    badge.textContent =
+      job.error?.code === 'QUOTA_EXHAUSTED' ? '配额耗尽 · 失败' : '生成失败';
+    badge.classList.add('is-error');
   } else {
     badge.textContent = job.status === 'cancelled' ? '已取消' : '已暂停 / 未完成';
     badge.classList.add('is-warn');
   }
+
+  // Live agent feedback banner while actively running
+  if (monitorLiveNote && monitorLiveNoteText) {
+    const liveMsg = isRunning ? job.feedback?.message || '' : '';
+    monitorLiveNote.hidden = !liveMsg;
+    if (liveMsg) monitorLiveNoteText.textContent = liveMsg;
+  }
+
+  renderJobErrorPanel(job);
 
   const list = $('#pipeline-steps');
   list.innerHTML = '';
   (job.stages || []).forEach((stage) => {
     const li = document.createElement('li');
     if (stage.done) li.classList.add('is-done');
-    else if (
-      job.activeStage === stage.key &&
-      (job.status === 'running' || job.status === 'draft_generating')
-    )
-      li.classList.add('is-active');
+    else if (job.activeStage === stage.key && isError) li.classList.add('is-error');
+    else if (job.activeStage === stage.key && isRunning) li.classList.add('is-active');
     li.innerHTML = '<span class="step-dot"></span><span></span>';
     li.querySelector('span:last-child').textContent = stage.label;
     list.append(li);
@@ -1174,6 +1307,12 @@ function renderJobState(job) {
   }
 
   $('#monitor-done').hidden = job.status !== 'completed';
+  if (job.status === 'completed' && monitorDoneText) {
+    monitorDoneText.textContent =
+      job.feedback?.message || '新壁纸已制作完成并加入作品库！';
+  }
+  renderJobEvents(job);
+
   const hasConv = Boolean(job.conversationId);
   const canDeleteJob = serverOnline && job.deletable !== false && Boolean(job.id);
   if (monitorConvWrap) monitorConvWrap.hidden = !hasConv;
@@ -1198,10 +1337,13 @@ function resetMonitorIdle() {
   selectedDraftVersion = null;
   lastDraftCount = 0;
   $('#monitor-title').textContent = '等待生成任务';
-  setMonitorProgress(0);
+  setMonitorProgress(0, false, false);
   const badge = $('#monitor-badge');
-  badge.classList.remove('is-running', 'is-done', 'is-warn');
+  badge.classList.remove('is-running', 'is-done', 'is-warn', 'is-error');
   badge.textContent = '空闲';
+  if (monitorLiveNote) monitorLiveNote.hidden = true;
+  if (monitorError) monitorError.hidden = true;
+  if (monitorEvents) monitorEvents.hidden = true;
   draftReviewBox.hidden = true;
   $('#monitor-previews').hidden = true;
   $('#monitor-done').hidden = true;
@@ -1378,6 +1520,80 @@ draftApproveBtn?.addEventListener('click', async () => {
   }
 });
 
+monitorRetryBtn?.addEventListener('click', async () => {
+  if (!activeJob || monitorRetryBtn.disabled) return;
+  clearMessage();
+  monitorRetryBtn.disabled = true;
+  monitorRetryText.textContent = '正在重新派发…';
+  try {
+    const res = await fetch(`/api/jobs/${encodeURIComponent(activeJob.id)}/retry`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: '{}'
+    });
+    const data = await res.json();
+    if (!res.ok || !data.ok || !data.job) {
+      throw new Error(data.error || `HTTP ${res.status}`);
+    }
+    notifiedStates.delete(data.job.id);
+    showMessage(`已重新派发任务「${data.job.title}」，Antigravity 正在重试…`);
+    applyJobUpdate(data.job, { notify: false });
+    startPolling(data.job.id);
+  } catch (err) {
+    showMessage(`重试失败：${err.message}`, true);
+    renderJobState(activeJob);
+  }
+});
+
+monitorUploadDraftBtn?.addEventListener('click', () => {
+  if (!activeJob || monitorUploadDraftBtn.disabled) return;
+  monitorUploadDraftFile?.click();
+});
+
+monitorUploadDraftFile?.addEventListener('change', () => {
+  const file = monitorUploadDraftFile.files?.[0];
+  monitorUploadDraftFile.value = '';
+  if (!file || !activeJob) return;
+  if (!/^image\/(png|jpeg|webp)$/i.test(file.type)) {
+    showMessage('仅支持 PNG、JPG 或 WebP 图片。', true);
+    return;
+  }
+  if (file.size > 15 * 1024 * 1024) {
+    showMessage('图片大小请控制在 15 MB 以内。', true);
+    return;
+  }
+  const jobId = activeJob.id;
+  monitorUploadDraftBtn.disabled = true;
+  monitorUploadDraftText.textContent = '正在上传原图…';
+  const reader = new FileReader();
+  reader.onload = async () => {
+    try {
+      const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}/upload-draft`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ imageDataUrl: String(reader.result || '') })
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok || !data.job) {
+        throw new Error(data.error || `HTTP ${res.status}`);
+      }
+      notifiedStates.delete(data.job.id);
+      selectedDraftVersion = null;
+      lastDraftCount = 0;
+      applyJobUpdate(data.job, { notify: false });
+      showMessage(`已上传本地原图作为 v${data.job.expectedDraftVersion}，现在可直接点击「开始生成 2.5D 壁纸」。`);
+    } catch (err) {
+      showMessage(`上传本地原图失败：${err.message}`, true);
+      if (activeJob) renderJobState(activeJob);
+    }
+  };
+  reader.onerror = () => {
+    showMessage('读取本地图片失败，请重新选择文件。', true);
+    if (activeJob) renderJobState(activeJob);
+  };
+  reader.readAsDataURL(file);
+});
+
 function renderHistory(jobs) {
   const box = $('#history-box');
   const list = $('#history-list');
@@ -1391,20 +1607,31 @@ function renderHistory(jobs) {
     const btn = document.createElement('button');
     btn.type = 'button';
     btn.className = 'history-item';
-    const stateLabel =
-      job.status === 'completed'
-        ? '已完成 · 点击预览'
-        : job.status === 'awaiting_approval'
-          ? '待确认原画'
-          : job.status === 'draft_generating'
-            ? '绘制原画中'
-            : job.status === 'running'
-              ? `生成中 ${job.progress}%`
-              : '未完成';
+    let stateLabel = '未完成';
+    let stateCls = '';
+    if (job.status === 'completed') {
+      stateLabel = '已完成 · 点击预览';
+      stateCls = 'is-done';
+    } else if (job.status === 'awaiting_approval') {
+      stateLabel = '待确认原画';
+    } else if (job.status === 'draft_generating') {
+      stateLabel = '绘制原画中';
+      stateCls = 'is-running';
+    } else if (job.status === 'running') {
+      stateLabel = `生成中 ${job.progress}%`;
+      stateCls = 'is-running';
+    } else if (job.status === 'failed') {
+      stateLabel = job.error?.code === 'QUOTA_EXHAUSTED' ? '配额耗尽 · 失败' : '生成失败';
+      stateCls = 'is-error';
+    } else if (job.status === 'cancelled') {
+      stateLabel = '已取消';
+    }
     btn.innerHTML =
       '<span class="history-item-title"></span><span class="history-item-state"></span>';
     btn.querySelector('.history-item-title').textContent = job.title || job.id;
-    btn.querySelector('.history-item-state').textContent = stateLabel;
+    const stateEl = btn.querySelector('.history-item-state');
+    stateEl.textContent = stateLabel;
+    if (stateCls) stateEl.classList.add(stateCls);
     btn.addEventListener('click', () => {
       activeJobId = job.id;
       selectedDraftVersion = null;
@@ -1420,6 +1647,56 @@ function renderHistory(jobs) {
   });
 }
 
+async function applyJobUpdate(job, { notify = true } = {}) {
+  if (!job || !job.id) return;
+  const idx = recentJobs.findIndex((j) => j.id === job.id);
+  if (idx >= 0) recentJobs[idx] = job;
+  else recentJobs.unshift(job);
+  renderGallery();
+  renderHistory(recentJobs);
+
+  if (activeJobId && activeJobId !== job.id) return;
+  activeJobId = job.id;
+  renderJobState(job);
+
+  const stateKey = `${job.status}:${job.attempt || 1}:${job.expectedDraftVersion || 1}:${job.error?.code || ''}`;
+  const isNewNotification = notifiedStates.get(job.id) !== stateKey;
+
+  if (job.status === 'awaiting_approval') {
+    stopPolling();
+    if (notify && isNewNotification) {
+      notifiedStates.set(job.id, stateKey);
+      showMessage(
+        job.feedback?.message ||
+          `原画底图 v${job.expectedDraftVersion} 已生成！请先在右侧审阅，满意即可点击「开始生成 2.5D 壁纸」，或直接输入修改意见。`
+      );
+    }
+  } else if (job.status === 'completed') {
+    stopPolling();
+    await refreshStatus(false);
+    if (job.scene) {
+      lastCompletedScene = job.scene;
+    }
+    if (notify && isNewNotification) {
+      notifiedStates.set(job.id, stateKey);
+      showMessage(
+        job.scene
+          ? `「${job.scene.title}」已生成完毕并加入作品库！点击右侧「进入 3D 视差预览」或下方卡片即可体验。`
+          : job.feedback?.message || '壁纸已生成完毕！'
+      );
+    }
+  } else if (job.status === 'failed' || job.status === 'incomplete' || job.status === 'cancelled') {
+    stopPolling();
+    if (notify && isNewNotification) {
+      notifiedStates.set(job.id, stateKey);
+      const errMsg =
+        job.error?.message ||
+        (job.status === 'cancelled' ? '任务已取消。' : '生成任务未能完成，请查看右侧详情或点击重试。');
+      showMessage(`任务「${job.title || job.id}」${job.status === 'failed' ? '生成失败' : '已中止'}：${errMsg}`, true);
+    }
+  }
+}
+
 async function pollJobOnce(jobId) {
   try {
     const res = await fetch(`/api/jobs/${encodeURIComponent(jobId)}`, {
@@ -1428,30 +1705,7 @@ async function pollJobOnce(jobId) {
     if (!res.ok) return;
     const data = await res.json();
     if (!data.ok || !data.job || activeJobId !== jobId || submitting) return;
-    const job = data.job;
-    renderJobState(job);
-
-    // Update job in recentJobs & gallery card live progress
-    const idx = recentJobs.findIndex((j) => j.id === job.id);
-    if (idx >= 0) recentJobs[idx] = job;
-    else recentJobs.unshift(job);
-    renderGallery();
-    renderHistory(recentJobs);
-
-    if (job.status === 'awaiting_approval') {
-      stopPolling();
-      showMessage(`原画底图 v${job.expectedDraftVersion} 已生成！请先在右侧审阅，满意即可点击「开始生成 2.5D 壁纸」，或直接输入修改意见。`);
-    } else if (job.status === 'completed') {
-      stopPolling();
-      await refreshStatus(false);
-      if (job.scene) {
-        lastCompletedScene = job.scene;
-        showMessage(`「${job.scene.title}」已生成完毕并加入作品库！点击右侧「进入 3D 视差预览」或下方卡片即可体验。`);
-      }
-    } else if (job.status !== 'running' && job.status !== 'draft_generating') {
-      stopPolling();
-      await refreshStatus(false);
-    }
+    await applyJobUpdate(data.job, { notify: true });
   } catch (_) {
     // Keep polling softly on transient errors
   }
@@ -1468,7 +1722,37 @@ function startPolling(jobId) {
   stopPolling();
   activeJobId = jobId;
   pollJobOnce(jobId);
-  pollTimer = setInterval(() => pollJobOnce(jobId), 3000);
+  const intervalMs = sseConnected ? 8000 : 3000;
+  pollTimer = setInterval(() => pollJobOnce(jobId), intervalMs);
+}
+
+function connectEventStream() {
+  if (location.protocol === 'file:' || typeof EventSource === 'undefined' || eventSource) return;
+  try {
+    const es = new EventSource('/api/events');
+    eventSource = es;
+    es.addEventListener('ready', () => {
+      sseConnected = true;
+    });
+    es.addEventListener('job_update', (ev) => {
+      try {
+        const data = JSON.parse(ev.data || '{}');
+        if (data.job && !submitting) {
+          applyJobUpdate(data.job, { notify: true });
+        }
+      } catch (_) {
+        // Ignore malformed SSE frames
+      }
+    });
+    es.addEventListener('job_deleted', () => {
+      refreshStatus(false);
+    });
+    es.onerror = () => {
+      sseConnected = false;
+    };
+  } catch (_) {
+    sseConnected = false;
+  }
 }
 
 async function refreshStatus(autoAttachRunning = true) {
@@ -1484,6 +1768,7 @@ async function refreshStatus(autoAttachRunning = true) {
     if (!res.ok) throw new Error('status not ok');
     const data = await res.json();
     setBridgeState(Boolean(data.connected), true);
+    connectEventStream();
     availableScenes = (data.scenes || []).map(normalizeScene);
     if (availableScenes.length === 0 && window.parallaxScene) {
       availableScenes = [normalizeScene(window.parallaxScene)];
@@ -1497,6 +1782,7 @@ async function refreshStatus(autoAttachRunning = true) {
         recentJobs.find((j) => j.status === 'draft_generating' || j.status === 'running') ||
         recentJobs[0];
       if (priority) {
+        activeJobId = priority.id;
         renderJobState(priority);
         if (priority.status === 'running' || priority.status === 'draft_generating') {
           startPolling(priority.id);
