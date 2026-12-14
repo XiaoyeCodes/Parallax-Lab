@@ -8,4 +8,5 @@ Thumbs.db
 output/
 *.mp4
 !web/media/scene.mp4
+!web/gallery/*/media/scene.mp4
 *.log

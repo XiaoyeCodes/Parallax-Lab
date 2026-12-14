@@ -635,9 +635,24 @@ def rewrite_scene_urls(scene: dict[str, Any], base_url: str, scene_id: str, asse
     return out
 
 
+def parse_gallery_js(path: Path) -> list[dict[str, Any]]:
+    if not path.is_file():
+        return []
+    text = path.read_text(encoding="utf-8-sig").strip()
+    match = re.search(r"window\.parallaxGallery\s*=\s*(\[.*\])\s*;?\s*$", text, re.S)
+    if not match:
+        return []
+    try:
+        data = json.loads(match.group(1))
+        return data if isinstance(data, list) else []
+    except json.JSONDecodeError:
+        return []
+
+
 def list_available_scenes() -> list[dict[str, Any]]:
     scenes: list[dict[str, Any]] = []
     seen_titles: set[tuple[str, str]] = set()
+    seen_ids: set[str] = set()
 
     if TASKS_DIR.is_dir():
         task_dirs = sorted(
@@ -675,13 +690,29 @@ def list_available_scenes() -> list[dict[str, Any]]:
                 except json.JSONDecodeError:
                     pass
             scenes.append(item)
+            seen_ids.add(task_dir.name)
             seen_titles.add((item.get("title", ""), item.get("subject", "")))
+
+    # Also include published static gallery scenes from web/gallery.js (for fresh git clones)
+    for raw in parse_gallery_js(WEB_DIR / "gallery.js"):
+        sid = str(raw.get("id") or "featured")
+        key = (raw.get("title", ""), raw.get("subject", ""))
+        if sid in seen_ids or key in seen_titles:
+            continue
+        base_rel = str(raw.get("baseUrl") or "").strip("/")
+        asset_root = (WEB_DIR / base_rel) if base_rel else WEB_DIR
+        item = rewrite_scene_urls(raw, f"/{base_rel}" if base_rel else "", sid, asset_root=asset_root)
+        item["featured"] = True
+        item["deletable"] = False
+        scenes.append(item)
+        seen_ids.add(sid)
+        seen_titles.add(key)
 
     featured_raw = parse_scene_js(WEB_DIR / "scene.js")
     if featured_raw:
         key = (featured_raw.get("title", ""), featured_raw.get("subject", ""))
         if key not in seen_titles or not scenes:
-            featured = rewrite_scene_urls(featured_raw, "", "featured")
+            featured = rewrite_scene_urls(featured_raw, "", "featured", asset_root=WEB_DIR)
             featured["featured"] = True
             featured["deletable"] = False
             scenes.append(featured)

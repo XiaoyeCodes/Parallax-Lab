@@ -1755,10 +1755,17 @@ function connectEventStream() {
   }
 }
 
+function getStaticScenes() {
+  if (Array.isArray(window.parallaxGallery) && window.parallaxGallery.length > 0) {
+    return window.parallaxGallery.map(normalizeScene);
+  }
+  return window.parallaxScene ? [normalizeScene(window.parallaxScene)] : [];
+}
+
 async function refreshStatus(autoAttachRunning = true) {
   if (location.protocol === 'file:') {
     setBridgeState(false, false);
-    availableScenes = window.parallaxScene ? [normalizeScene(window.parallaxScene)] : [];
+    availableScenes = getStaticScenes();
     renderGallery();
     syncRouteFromHash();
     return;
@@ -1770,8 +1777,8 @@ async function refreshStatus(autoAttachRunning = true) {
     setBridgeState(Boolean(data.connected), true);
     connectEventStream();
     availableScenes = (data.scenes || []).map(normalizeScene);
-    if (availableScenes.length === 0 && window.parallaxScene) {
-      availableScenes = [normalizeScene(window.parallaxScene)];
+    if (availableScenes.length === 0) {
+      availableScenes = getStaticScenes();
     }
     recentJobs = data.jobs || [];
     renderGallery();
@@ -1792,7 +1799,7 @@ async function refreshStatus(autoAttachRunning = true) {
     syncRouteFromHash();
   } catch (_) {
     setBridgeState(false, false);
-    availableScenes = window.parallaxScene ? [normalizeScene(window.parallaxScene)] : [];
+    availableScenes = getStaticScenes();
     renderGallery();
     syncRouteFromHash();
   }
@@ -1986,9 +1993,9 @@ genForm?.addEventListener('submit', async (e) => {
   }
 });
 
-// Boot with built-in scene in gallery immediately, then sync live server
-if (window.parallaxScene) {
-  availableScenes = [normalizeScene(window.parallaxScene)];
+// Boot with built-in published gallery immediately, then sync live server
+availableScenes = getStaticScenes();
+if (availableScenes.length > 0) {
   renderGallery();
 }
 refreshStatus(true);

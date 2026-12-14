@@ -9,22 +9,25 @@ window.parallaxScene = {
   "duration": 8.0,
   "layers": [
     {
+      "file": "L1.png",
       "label": "极光夜空",
-      "z": 2550,
+      "z": 2550.0,
       "src": "media/layer-1.webp",
       "thumb": "media/detail-1.webp",
       "blur_sigma": 0.65
     },
     {
+      "file": "L2.png",
       "label": "新东京天际线",
-      "z": 1850,
+      "z": 1850.0,
       "src": "media/layer-2.webp",
       "thumb": "media/detail-2.webp",
       "blur_sigma": 0.25
     },
     {
+      "file": "L3.png",
       "label": "全息音轨",
-      "z": 1420,
+      "z": 350.0,
       "src": "media/layer-3.webp",
       "thumb": "media/detail-3.webp",
       "motion": {
@@ -41,8 +44,9 @@ window.parallaxScene = {
       }
     },
     {
+      "file": "L4.png",
       "label": "初音未来",
-      "z": 940,
+      "z": 350.0,
       "src": "media/layer-4.webp",
       "thumb": "media/detail-4.webp",
       "motion": {
@@ -57,8 +61,9 @@ window.parallaxScene = {
       }
     },
     {
+      "file": "L5.png",
       "label": "樱花与音符",
-      "z": 620,
+      "z": 620.0,
       "src": "media/layer-5.webp",
       "thumb": "media/detail-5.webp",
       "motion": {
