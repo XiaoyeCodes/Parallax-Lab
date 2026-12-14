@@ -1,5 +1,110 @@
 window.parallaxGallery = [
   {
+    "title": "孤舟寒江雪",
+    "subtitle": "Solitary Angler in River Snow",
+    "subject": "水墨山水",
+    "description": "取材自柳宗元《江雪》水墨画卷，千山积雪、寒江游雾、孤舟蓑笠翁与近景覆雪古松层层分离，在悠然推拉运镜与漫天飞雪中展现深邃静谧的东方山水意境。",
+    "width": 1920,
+    "height": 1080,
+    "fps": 60,
+    "duration": 8.0,
+    "layers": [
+      {
+        "file": "L1.png",
+        "label": "远景天际与题诗印章",
+        "z": 2950,
+        "src": "media/layer-1.webp",
+        "thumb": "media/detail-1.webp",
+        "blur_sigma": 0.6
+      },
+      {
+        "file": "L2.png",
+        "label": "中远景雪山与寒江水面",
+        "z": 2050,
+        "src": "media/layer-2.webp",
+        "thumb": "media/detail-2.webp",
+        "blur_sigma": 0.25
+      },
+      {
+        "file": "L6_far.png",
+        "label": "漫天飘雪粒子 · 远景",
+        "z": 1426.0,
+        "src": "media/layer-3.webp",
+        "thumb": "media/detail-3.webp",
+        "motion": {
+          "bob_x": 4.88,
+          "bob_y": 3.58,
+          "bob_x_freq": 1.0,
+          "bob_y_freq": 1.0,
+          "phase": 0.5
+        }
+      },
+      {
+        "file": "L3.png",
+        "label": "中景寒林雪岸与江面游雾",
+        "z": 1380,
+        "src": "media/layer-4.webp",
+        "thumb": "media/detail-4.webp",
+        "motion": {
+          "bob_x": 3.0,
+          "bob_x_freq": 1.0,
+          "phase": 0.4
+        }
+      },
+      {
+        "file": "L4.png",
+        "label": "主角：孤舟蓑笠翁",
+        "z": 780,
+        "src": "media/layer-5.webp",
+        "thumb": "media/detail-5.webp",
+        "motion": {
+          "bob_x": 2.5,
+          "bob_y": 3.5,
+          "bob_x_freq": 1.0,
+          "bob_y_freq": 1.0,
+          "rot_deg": 0.45,
+          "rot_freq": 1.0,
+          "rot_pivot": [
+            0.64,
+            0.84
+          ]
+        }
+      },
+      {
+        "file": "L6_near.png",
+        "label": "漫天飘雪粒子 · 近景",
+        "z": 593.0,
+        "src": "media/layer-6.webp",
+        "thumb": "media/detail-6.webp",
+        "motion": {
+          "bob_x": 10.12,
+          "bob_y": 7.43,
+          "bob_x_freq": 1.0,
+          "bob_y_freq": 1.0,
+          "phase": 1.65
+        }
+      },
+      {
+        "file": "L5.png",
+        "label": "近景覆雪古松与岸石",
+        "z": 560,
+        "src": "media/layer-7.webp",
+        "thumb": "media/detail-7.webp",
+        "motion": {
+          "bob_x": 3.0,
+          "bob_y": 1.5,
+          "bob_x_freq": 1.0,
+          "bob_y_freq": 2.0,
+          "phase": 1.4
+        }
+      }
+    ],
+    "backdrop": "media/backdrop.webp",
+    "movie": "media/scene.mp4",
+    "id": "20261214_111139",
+    "baseUrl": "gallery/20261214_111139/"
+  },
+  {
     "title": "风起青原 · 逐光飞行",
     "subtitle": "Soaring Over the Sunlit Valley",
     "subject": "奇幻飞行",
